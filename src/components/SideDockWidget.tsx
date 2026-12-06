@@ -103,6 +103,23 @@ function calcTrackProgress(trackTasks: Task[]): number {
   return Math.round(active.reduce((s, t) => s + t.progress, 0) / active.length);
 }
 
+function formatShortSec(sec: number): string {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h${remM}m` : `${h}h`;
+}
+
+function formatElapsedShort(iso?: string, nowMs = Date.now()): string {
+  if (!iso) return '';
+  const start = Date.parse(iso);
+  if (!Number.isFinite(start)) return '';
+  return formatShortSec(Math.max(0, (nowMs - start) / 1000));
+}
+
 function ringColor(status: Track['status']): string {
   if (status === 'needs_input') return 'var(--amber-accent)';
   if (status === 'review_ready' || status === 'done') return 'var(--emerald-accent)';
@@ -158,7 +175,16 @@ export function SideDockWidget({
   const [showClosedSubs, setShowClosedSubs] = useState(false);
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
   const [showAllQuotas, setShowAllQuotas] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const hasRunningTasks = tasks.some((t) => t.status === 'running');
+  useEffect(() => {
+    if (!hasRunningTasks) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => clearInterval(id);
+  }, [hasRunningTasks]);
 
   useEffect(() => {
     if (openMasterNonce > 0) {
@@ -1296,11 +1322,25 @@ export function SideDockWidget({
                     {selectedScope.mTasks.map((task) => {
                       const assignee = agentsById.get(task.assignedAgentId);
                       const isSubTask = assignee && assignee.role === 'sub';
+                      const elapsed =
+                        task.status === 'running'
+                          ? formatElapsedShort(task.startedAt || task.updatedAt || task.createdAt, nowMs)
+                          : '';
+                      const runningPill =
+                        task.watchState === 'exited'
+                          ? '已结束'
+                          : task.liveUnits
+                          ? `${task.liveUnits.done}/${task.liveUnits.total}${
+                              task.liveEtaSeconds ? ` · 余${formatShortSec(task.liveEtaSeconds)}` : ''
+                            }`
+                          : `${task.progress}%${elapsed ? ` · ${elapsed}` : ''}${
+                              task.liveEtaSeconds ? ` · 余${formatShortSec(task.liveEtaSeconds)}` : ''
+                            }`;
                       const statusLabel =
                         task.status === 'done'
                           ? '已完成'
                           : task.status === 'running'
-                          ? `${task.progress}%`
+                          ? runningPill
                           : task.status === 'blocked'
                           ? '需拍板'
                           : '待执行';
@@ -1446,11 +1486,32 @@ export function SideDockWidget({
                                       <div className="dock-task-empty">待命中</div>
                                     ) : (
                                       memberTasks.map((task) => {
+                                        const elapsed =
+                                          task.status === 'running'
+                                            ? formatElapsedShort(
+                                                task.startedAt || task.updatedAt || task.createdAt,
+                                                nowMs
+                                              )
+                                            : '';
+                                        const runningPill =
+                                          task.watchState === 'exited'
+                                            ? '已结束'
+                                            : task.liveUnits
+                                            ? `${task.liveUnits.done}/${task.liveUnits.total}${
+                                                task.liveEtaSeconds
+                                                  ? ` · 余${formatShortSec(task.liveEtaSeconds)}`
+                                                  : ''
+                                              }`
+                                            : `${task.progress}%${elapsed ? ` · ${elapsed}` : ''}${
+                                                task.liveEtaSeconds
+                                                  ? ` · 余${formatShortSec(task.liveEtaSeconds)}`
+                                                  : ''
+                                              }`;
                                         const statusLabel =
                                           task.status === 'done'
                                             ? '已完成'
                                             : task.status === 'running'
-                                            ? `${task.progress}%`
+                                            ? runningPill
                                             : task.status === 'blocked'
                                             ? '需拍板'
                                             : '待执行';

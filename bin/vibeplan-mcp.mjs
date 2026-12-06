@@ -116,6 +116,7 @@ const TOOLS = [
         options: { type: 'array', items: { type: 'string' } },
         closeAgents: { type: 'array', items: { type: 'string' } },
         reopenAgents: { type: 'array', items: { type: 'string' } },
+        watch: { type: 'object' },
       },
     },
   },
@@ -349,6 +350,7 @@ async function handleToolCall(name, args = {}) {
           progress: args.progress,
           summary: args.summary ?? args.outputSummary,
           tokensUsed: args.tokensUsed,
+          watch: args.watch,
         });
       }
       if (Array.isArray(args.updates)) {
@@ -360,6 +362,7 @@ async function handleToolCall(name, args = {}) {
               progress: u.progress,
               summary: u.summary ?? u.outputSummary,
               tokensUsed: u.tokensUsed,
+              watch: u.watch,
             });
           }
         }
@@ -379,6 +382,7 @@ async function handleToolCall(name, args = {}) {
             progress: item.progress,
             outputSummary: item.summary,
             tokensUsed: item.tokensUsed,
+            watch: item.watch,
           }
         );
         updated += 1;

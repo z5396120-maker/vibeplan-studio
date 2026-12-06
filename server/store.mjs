@@ -34,6 +34,7 @@ export class WorkspaceStore {
         const defaults = createSeedState();
         this.state.masterMessages = this.state.masterMessages || [];
         this.state.agentMessages = this.state.agentMessages || [];
+        this.state.taskDurations = this.state.taskDurations || {};
         this.state.revisions = this.state.revisions || [];
         this.state.notifications = this.state.notifications || [];
         this.state.tracks = (this.state.tracks || []).map((t) => ({
@@ -74,6 +75,7 @@ export class WorkspaceStore {
   reset() {
     this.state = createSeedState();
     this.state.agentMessages = this.state.agentMessages || [];
+    this.state.taskDurations = this.state.taskDurations || {};
     this.save();
     this.emit('state', this.state);
     return this.state;

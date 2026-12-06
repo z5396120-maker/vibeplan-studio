@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WorkspaceStore } from './store.mjs';
 import { syncLocalTelemetryIntoStore } from './local-telemetry.mjs';
+import { pollTaskWatchers } from './task-watcher.mjs';
 import {
   sendBusMessage,
   readBusInbox,
@@ -78,6 +79,13 @@ if (isLocalTelemetryEnabled()) {
       console.error('[telemetry] sync error:', err);
     }
   }, 10_000);
+  setInterval(() => {
+    try {
+      pollTaskWatchers(store);
+    } catch (err) {
+      console.error('[task-watcher] poll error:', err);
+    }
+  }, 3_000);
 }
 
 function sendJson(res, status, data) {
@@ -351,6 +359,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && taskProgressMatch) {
       const body = await readBody(req);
       const result = reportTaskProgress(store, decodeURIComponent(taskProgressMatch[1]), body);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/tasks/watch/poll') {
+      const result = pollTaskWatchers(store);
       return sendJson(res, 200, result);
     }
 

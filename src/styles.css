@@ -4111,6 +4111,8 @@ select:focus-visible {
 .dock-task-pill.is-running {
   background: rgba(59, 130, 246, 0.22);
   color: #60a5fa;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dock-task-pill.is-blocked {

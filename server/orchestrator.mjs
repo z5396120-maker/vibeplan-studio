@@ -1,5 +1,6 @@
 import { uid, nowIso } from './store.mjs';
 import { createSeedState } from './seed.mjs';
+import { recordTaskDuration } from './task-watcher.mjs';
 
 const AVATAR_COLORS = ['#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ec4899', '#6366f1'];
 
@@ -1037,6 +1038,26 @@ export function reportTaskProgress(store, taskId, payload = {}) {
 
   task.status = nextStatus;
   task.progress = nextProgress;
+  if (nextStatus === 'running' && !task.startedAt) {
+    task.startedAt = nowIso();
+  }
+  if (payload.watch && typeof payload.watch === 'object') {
+    const w = payload.watch;
+    const pidNum = Number(w.pid);
+    const totalNum = Number(w.total);
+    task.watch = {
+      ...(Number.isInteger(pidNum) && pidNum > 1 ? { pid: pidNum } : {}),
+      ...(typeof w.logPath === 'string' && w.logPath.trim() ? { logPath: w.logPath.trim() } : {}),
+      ...(Number.isFinite(totalNum) && totalNum > 0 ? { total: Math.round(totalNum) } : {}),
+      ...(typeof w.pattern === 'string' && w.pattern.trim() ? { pattern: w.pattern.trim() } : {}),
+    };
+    task.watchState = 'watching';
+  }
+  if (nextStatus === 'done') {
+    recordTaskDuration(state, task);
+    task.liveEtaSeconds = undefined;
+    if (task.watch) task.watchState = 'finished';
+  }
   if (payload.outputSummary !== undefined) {
     if (typeof payload.outputSummary !== 'string') {
       throw new Error('outputSummary 必须为字符串');
@@ -1814,6 +1835,7 @@ export function quickStartPlan(store, payload = {}) {
       status,
       progress: rawProgress,
       order: idx + 1,
+      ...(status === 'running' ? { startedAt: nowIso() } : {}),
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };

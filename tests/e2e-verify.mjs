@@ -983,4 +983,62 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
       fs.rmSync(TMP_PEERS_FILE, { force: true });
     }
   });
+
+  it('13. Task watcher parses log units, detects exited PID, and records task duration history', async () => {
+    const tmpLog = path.join(os.tmpdir(), `vibeplan-watch-${process.pid}-${Date.now()}.log`);
+    fs.writeFileSync(
+      tmpLog,
+      [
+        'PASS test-1.spec.ts',
+        'PASS test-2.spec.ts',
+        'PASS test-3.spec.ts',
+        'FAIL test-4.spec.ts',
+      ].join('\n'),
+      'utf8'
+    );
+
+    try {
+      const startRes = await apiJson('POST', '/api/plans/quick-start', {
+        planTitle: 'Watcher ETA Test',
+        sourceClient: 'Claude Code',
+        steps: [{ title: 'Run Integration Suite' }],
+      });
+      assert.equal(startRes.status, 200);
+      const taskId = startRes.data.tasks[0].id;
+
+      const backdatedStart = new Date(Date.now() - 20_000).toISOString();
+      const updRes = await apiJson('POST', `/api/tasks/${encodeURIComponent(taskId)}/progress`, {
+        status: 'running',
+        progress: 15,
+        watch: { pid: 999999, logPath: tmpLog, total: 10 },
+      });
+      assert.equal(updRes.status, 200);
+
+      // Force a quick poll via /api/tasks/watch/poll
+      const pollRes = await apiJson('POST', '/api/tasks/watch/poll', {});
+      assert.equal(pollRes.status, 200);
+      assert.equal(pollRes.data.changed, true);
+
+      let stateRes = await apiJson('GET', '/api/state');
+      const watchedTask = stateRes.data.tasks.find((t) => t.id === taskId);
+      assert.equal(watchedTask.progress, 40);
+      assert.deepEqual(watchedTask.liveUnits, { done: 4, total: 10 });
+      assert.equal(watchedTask.watchState, 'exited');
+
+      // Mark done and verify historical duration is recorded
+      await new Promise((r) => setTimeout(r, 1100));
+      const doneRes = await apiJson('POST', `/api/tasks/${encodeURIComponent(taskId)}/progress`, {
+        status: 'done',
+        progress: 100,
+        outputSummary: 'All done',
+      });
+      assert.equal(doneRes.status, 200);
+      stateRes = await apiJson('GET', '/api/state');
+      const hist = stateRes.data.taskDurations?.['run integration suite'];
+      assert.ok(hist && hist.avgMs >= 1000 && hist.samples >= 1, `Expected duration history, got ${JSON.stringify(hist)}`);
+      assert.ok(backdatedStart);
+    } finally {
+      fs.rmSync(tmpLog, { force: true });
+    }
+  });
 });

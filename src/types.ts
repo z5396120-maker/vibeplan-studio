@@ -129,6 +129,12 @@ export interface Task {
   progress: number;
   order: number;
   outputSummary?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  createdAt?: string;
+  liveEtaSeconds?: number;
+  liveUnits?: { done: number; total: number };
+  watchState?: 'watching' | 'alive' | 'exited' | 'finished';
 }
 
 export interface RevisionEvent {
