@@ -90,9 +90,9 @@ interface SideDockWidgetProps {
 
 const PRIORITY_ORDER: Record<Track['status'], number> = {
   needs_input: 0,
-  review_ready: 1,
-  running: 2,
-  pending: 3,
+  running: 1,
+  pending: 2,
+  review_ready: 3,
   done: 4,
   superseded: 5,
 };
@@ -171,7 +171,8 @@ export function SideDockWidget({
   const [chatInput, setChatInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [selectedMasterId, setSelectedMasterId] = useState<string | null>(null);
-  const [planAutoExpanded, setPlanAutoExpanded] = useState(true);
+  const [expandedTracks, setExpandedTracks] = useState<Record<string, boolean>>({});
+  const [showHistoryStages, setShowHistoryStages] = useState(false);
   const [showClosedSubs, setShowClosedSubs] = useState(false);
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
   const [showAllQuotas, setShowAllQuotas] = useState(false);
@@ -217,7 +218,15 @@ export function SideDockWidget({
   const unresolved = notifications.filter((n) => !n.resolved);
   const allActiveTracks = tracks
     .filter((t) => t.status !== 'superseded')
-    .sort((a, b) => PRIORITY_ORDER[a.status] - PRIORITY_ORDER[b.status]);
+    .sort((a, b) => {
+      const pa = PRIORITY_ORDER[a.status];
+      const pb = PRIORITY_ORDER[b.status];
+      if (pa !== pb) return pa - pb;
+      return (
+        Date.parse(b.updatedAt || b.createdAt || '') -
+        Date.parse(a.updatedAt || a.createdAt || '')
+      );
+    });
   const allSupersededTracks = tracks
     .filter((t) => t.status === 'superseded')
     .sort((a, b) => b.version - a.version);
@@ -273,14 +282,20 @@ export function SideDockWidget({
         return a.name.localeCompare(b.name);
       });
 
+    const liveStages = mActiveTracks.filter(
+      (tr) => tr.status === 'running' || tr.status === 'needs_input'
+    );
+    const progressTracks = liveStages.length > 0 ? liveStages : mActiveTracks.slice(0, 1);
+    const mCurrentStageIds = new Set(progressTracks.map((tr) => tr.id));
+
     const mProgress =
-      mActiveTracks.length === 0
+      progressTracks.length === 0
         ? 0
         : Math.round(
-            mActiveTracks.reduce(
+            progressTracks.reduce(
               (sum, tr) => sum + calcTrackProgress(tasks.filter((t) => t.trackId === tr.id)),
               0
-            ) / mActiveTracks.length
+            ) / progressTracks.length
           );
     const mIsWorking =
       mTasks.some((t) => t.status === 'running') || m.status === 'working';
@@ -293,6 +308,7 @@ export function SideDockWidget({
       mActiveTracks,
       mSupersededTracks,
       mTrackIds,
+      mCurrentStageIds,
       mTasks,
       mProgress,
       mIsWorking,
@@ -310,7 +326,7 @@ export function SideDockWidget({
 
   const selectMaster = (masterId: string, openPanel = true) => {
     setSelectedMasterId(masterId);
-    setPlanAutoExpanded(true);
+    setShowHistoryStages(false);
     onSelectTrack(null);
     if (openPanel && isTucked) {
       onChangeDockState('peek');
@@ -1295,91 +1311,166 @@ export function SideDockWidget({
               <div className="dock-empty-plan">
                 {master?.name || '主控'} 暂无进行中计划，等待通过 MCP 同步。
               </div>
-            ) : (
-              <div className="dock-master-plan-dropdown">
-                <button
-                  className="dock-plan-drop-head"
-                  onClick={() => setPlanAutoExpanded((v) => !v)}
-                >
-                  <div className="dock-plan-drop-left">
-                    {planAutoExpanded ? (
-                      <ChevronDown size={13} className="dock-chevron-muted" />
-                    ) : (
-                      <ChevronRight size={13} className="dock-chevron-muted" />
-                    )}
-                    <span className="dock-plan-drop-title">
-                      {selectedScope.mActiveTracks[0].code} · {selectedScope.mActiveTracks[0].title}
+            ) : (() => {
+              const liveOrPending = selectedScope.mActiveTracks.filter(
+                (tr) =>
+                  tr.status === 'running' ||
+                  tr.status === 'needs_input' ||
+                  tr.status === 'pending'
+              );
+              const primaryStages =
+                liveOrPending.length > 0
+                  ? liveOrPending
+                  : selectedScope.mActiveTracks.slice(0, 1);
+              const primaryIds = new Set(primaryStages.map((tr) => tr.id));
+              const historyStages = selectedScope.mActiveTracks.filter(
+                (tr) => !primaryIds.has(tr.id)
+              );
+
+              const renderTaskLeaf = (task: Task, stepIdx: number) => {
+                const assignee = agentsById.get(task.assignedAgentId);
+                const isSubTask = assignee && assignee.role === 'sub';
+                const elapsed =
+                  task.status === 'running'
+                    ? formatElapsedShort(task.startedAt || task.updatedAt || task.createdAt, nowMs)
+                    : '';
+                const runningPill =
+                  task.watchState === 'exited'
+                    ? '已结束'
+                    : task.liveUnits
+                    ? `${task.liveUnits.done}/${task.liveUnits.total}${
+                        task.liveEtaSeconds ? ` · 余${formatShortSec(task.liveEtaSeconds)}` : ''
+                      }`
+                    : `${task.progress}%${elapsed ? ` · ${elapsed}` : ''}${
+                        task.liveEtaSeconds ? ` · 余${formatShortSec(task.liveEtaSeconds)}` : ''
+                      }`;
+                const statusLabel =
+                  task.status === 'done'
+                    ? '已完成'
+                    : task.status === 'running'
+                    ? runningPill
+                    : task.status === 'blocked'
+                    ? '需拍板'
+                    : '待执行';
+
+                return (
+                  <button
+                    key={task.id}
+                    className={`dock-task-leaf is-${task.status} ${
+                      task.status === 'running' ? 'is-working-breathe' : ''
+                    }`}
+                    onClick={() => {
+                      setActiveBookmark({ kind: 'master' });
+                      setDetailTab('plan');
+                      onSelectTrack(task.trackId);
+                      onChangeDockState('expanded');
+                    }}
+                    title={`${stepIdx + 1}. ${task.title}${assignee ? ` · ${assignee.name}` : ''} (${task.progress}%)${task.outputSummary ? ` · ${task.outputSummary}` : ''}`}
+                  >
+                    <span className="dock-task-left">
+                      <span className={`dock-task-glyph is-${task.status}`}>
+                        {task.status === 'done' ? <Check size={9} strokeWidth={3} /> : null}
+                      </span>
+                      <span className="dock-task-step-num">{stepIdx + 1}.</span>
+                      <span className="dock-task-title">{task.title}</span>
                     </span>
-                  </div>
-                  <span className="dock-plan-drop-meta">
-                    {selectedScope.mTasks.filter((t) => t.status === 'done').length}/
-                    {selectedScope.mTasks.length}
-                  </span>
-                </button>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                      {isSubTask && (
+                        <span className="dock-task-assignee-tag">{assignee.name}</span>
+                      )}
+                      <span className={`dock-task-pill is-${task.status}`}>
+                        {statusLabel}
+                      </span>
+                    </span>
+                  </button>
+                );
+              };
 
-                {planAutoExpanded && (
-                  <div className="dock-task-subtree">
-                    {selectedScope.mTasks.map((task) => {
-                      const assignee = agentsById.get(task.assignedAgentId);
-                      const isSubTask = assignee && assignee.role === 'sub';
-                      const elapsed =
-                        task.status === 'running'
-                          ? formatElapsedShort(task.startedAt || task.updatedAt || task.createdAt, nowMs)
-                          : '';
-                      const runningPill =
-                        task.watchState === 'exited'
-                          ? '已结束'
-                          : task.liveUnits
-                          ? `${task.liveUnits.done}/${task.liveUnits.total}${
-                              task.liveEtaSeconds ? ` · 余${formatShortSec(task.liveEtaSeconds)}` : ''
-                            }`
-                          : `${task.progress}%${elapsed ? ` · ${elapsed}` : ''}${
-                              task.liveEtaSeconds ? ` · 余${formatShortSec(task.liveEtaSeconds)}` : ''
-                            }`;
-                      const statusLabel =
-                        task.status === 'done'
-                          ? '已完成'
-                          : task.status === 'running'
-                          ? runningPill
-                          : task.status === 'blocked'
-                          ? '需拍板'
-                          : '待执行';
+              const renderStageCard = (tr: Track, isHistory: boolean) => {
+                const stageTasks = tasks
+                  .filter((t) => t.trackId === tr.id && t.status !== 'cancelled')
+                  .sort((a, b) => (a.order || 0) - (b.order || 0));
+                const stageDone = stageTasks.filter((t) => t.status === 'done').length;
+                const isRework =
+                  !isHistory &&
+                  historyStages.length > 0 &&
+                  (tr.status === 'running' || tr.status === 'needs_input');
+                const isOpen = expandedTracks[tr.id] ?? !isHistory;
 
-                      return (
-                        <button
-                          key={task.id}
-                          className={`dock-task-leaf is-${task.status} ${
-                            task.status === 'running' ? 'is-working-breathe' : ''
-                          }`}
-                          onClick={() => {
-                            setActiveBookmark({ kind: 'master' });
-                            setDetailTab('plan');
-                            onSelectTrack(task.trackId);
-                            onChangeDockState('expanded');
-                          }}
-                          title={`${task.title}${assignee ? ` · ${assignee.name}` : ''} (${task.progress}%)`}
-                        >
-                          <span className="dock-task-left">
-                            <span className={`dock-task-glyph is-${task.status}`}>
-                              {task.status === 'done' ? <Check size={9} strokeWidth={3} /> : null}
-                            </span>
-                            <span className="dock-task-title">{task.title}</span>
-                          </span>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                            {isSubTask && (
-                              <span className="dock-task-assignee-tag">{assignee.name}</span>
-                            )}
-                            <span className={`dock-task-pill is-${task.status}`}>
-                              {statusLabel}
-                            </span>
-                          </span>
-                        </button>
-                      );
-                    })}
+                return (
+                  <div
+                    key={tr.id}
+                    className={`dock-stage-card ${isRework ? 'is-rework' : ''} ${
+                      isHistory ? 'is-history' : ''
+                    }`}
+                  >
+                    <button
+                      className="dock-plan-drop-head"
+                      onClick={() =>
+                        setExpandedTracks((prev) => ({ ...prev, [tr.id]: !isOpen }))
+                      }
+                      title={`${tr.code} · ${tr.title}`}
+                    >
+                      <div className="dock-plan-drop-left">
+                        {isOpen ? (
+                          <ChevronDown size={13} className="dock-chevron-muted" />
+                        ) : (
+                          <ChevronRight size={13} className="dock-chevron-muted" />
+                        )}
+                        {isRework && (
+                          <span className="dock-stage-badge is-rework">返修</span>
+                        )}
+                        {!isRework && !isHistory && tr.status === 'running' && (
+                          <span className="dock-stage-badge is-running">进行中</span>
+                        )}
+                        {isHistory && (
+                          <span className="dock-stage-badge is-done">已完成</span>
+                        )}
+                        <span className="dock-plan-drop-title">
+                          {tr.code} · {tr.title}
+                        </span>
+                      </div>
+                      <span className="dock-plan-drop-meta">
+                        {stageDone}/{stageTasks.length}
+                      </span>
+                    </button>
+
+                    {isOpen && (
+                      <div className="dock-task-subtree">
+                        {stageTasks.map((task, idx) => renderTaskLeaf(task, idx))}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            )}
+                );
+              };
+
+              return (
+                <div className="dock-master-plan-dropdown">
+                  {primaryStages.map((tr) => renderStageCard(tr, false))}
+
+                  {historyStages.length > 0 && (
+                    <div className="dock-history-stages-wrap">
+                      <button
+                        className="dock-history-stages-toggle"
+                        onClick={() => setShowHistoryStages((v) => !v)}
+                      >
+                        <span>已完成前置阶段（{historyStages.length}）</span>
+                        {showHistoryStages ? (
+                          <ChevronUp size={12} />
+                        ) : (
+                          <ChevronDown size={12} />
+                        )}
+                      </button>
+                      {showHistoryStages && (
+                        <div className="dock-history-stages-list">
+                          {historyStages.map((tr) => renderStageCard(tr, true))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Dynamic Sub-Agents: ONLY show active/invoked/re-opened sub-agents for this Master/task */}
             {(() => {
