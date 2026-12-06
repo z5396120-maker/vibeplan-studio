@@ -1,0 +1,144 @@
+import type { LLMConfig, ModelTier, WorkspaceState } from './types';
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getState: () => request<WorkspaceState>('/api/state'),
+  createFeature: (payload: {
+    prompt: string;
+    milestoneId?: string;
+    autoSpawnSubAgent?: boolean;
+  }) =>
+    request('/api/features', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  spawnAgent: (payload: {
+    name: string;
+    title: string;
+    model: string;
+    tier: ModelTier;
+    departmentId?: string;
+    reportsToAgentId?: string;
+  }) =>
+    request('/api/agents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createDepartment: (payload: {
+    name: string;
+    kind: 'execution' | 'review' | 'custom';
+    color: string;
+    description: string;
+  }) =>
+    request('/api/org/departments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateAgentOrg: (
+    agentId: string,
+    payload: {
+      departmentId?: string;
+      reportsToAgentId?: string;
+      title?: string;
+      model?: string;
+      tier?: ModelTier;
+    }
+  ) =>
+    request(`/api/org/agents/${encodeURIComponent(agentId)}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createCommChannel: (payload: {
+    fromId: string;
+    toId: string;
+    direction: 'one_way' | 'two_way';
+    rule: string;
+  }) =>
+    request('/api/org/channels', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleCommChannel: (channelId: string) =>
+    request(`/api/org/channels/${encodeURIComponent(channelId)}/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  deleteCommChannel: (channelId: string) =>
+    request(`/api/org/channels/${encodeURIComponent(channelId)}/delete`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  forkTrack: (
+    trackId: string,
+    payload: {
+      title: string;
+      description: string;
+      changeReason: string;
+      tasks: Array<{ title: string; detail: string; assignedAgentId: string }>;
+      modifiedBy?: string;
+    }
+  ) =>
+    request(`/api/tracks/${encodeURIComponent(trackId)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  restoreTrack: (trackId: string) =>
+    request(`/api/tracks/${encodeURIComponent(trackId)}/restore`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  respondTrack: (
+    trackId: string,
+    payload: {
+      action: 'reply' | 'approve' | 'reject';
+      message?: string;
+      selectedOption?: string;
+    }
+  ) =>
+    request(`/api/tracks/${encodeURIComponent(trackId)}/respond`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleSimulation: () =>
+    request<{ simulationRunning: boolean }>('/api/simulation/toggle', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  stepSimulation: () =>
+    request<{ changed: boolean }>('/api/simulation/step', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  saveSettings: (payload: Partial<LLMConfig>) =>
+    request<LLMConfig>('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  chatWithMaster: (payload: {
+    message: string;
+    trackId?: string;
+    selectedOption?: string;
+    action?: 'reply' | 'approve' | 'reject';
+  }) =>
+    request('/api/master/chat', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resetWorkspace: () =>
+    request<WorkspaceState>('/api/reset', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  exportMarkdownUrl: '/api/export?format=md',
+};

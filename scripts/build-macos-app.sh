@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_NAME="VibePlan Studio"
+APP_BUNDLE="$ROOT_DIR/dist-app/${APP_NAME}.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RES_DIR="$CONTENTS_DIR/Resources"
+ICONSET_DIR="$ROOT_DIR/dist-app/AppIcon.iconset"
+NODE_BIN="$(command -v node)"
+
+echo "1. Building frontend bundle..."
+cd "$ROOT_DIR"
+npx tsc --noEmit
+npm run build
+
+echo "2. Preparing .app bundle structure..."
+rm -rf "$APP_BUNDLE" "$ICONSET_DIR"
+mkdir -p "$MACOS_DIR" "$RES_DIR" "$ICONSET_DIR"
+
+echo "3. Generating AppIcon.icns..."
+swift "$ROOT_DIR/macos/make-icon.swift" "$ICONSET_DIR"
+iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
+rm -rf "$ICONSET_DIR"
+
+echo "4. Compiling native Swift macOS binary..."
+swiftc -O \
+  -framework Cocoa \
+  -framework WebKit \
+  "$ROOT_DIR/macos/VibePlanApp.swift" \
+  -o "$MACOS_DIR/VibePlanStudio"
+
+echo "5. Writing Info.plist..."
+cat >"$CONTENTS_DIR/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>VibePlan Studio</string>
+  <key>CFBundleExecutable</key>
+  <string>VibePlanStudio</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.vibeplan.studio</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>VibePlan Studio</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <key>VibePlanProjectDir</key>
+  <string>$ROOT_DIR</string>
+  <key>VibePlanNodeBin</key>
+  <string>$NODE_BIN</string>
+</dict>
+</plist>
+EOF
+
+echo "6. Ad-hoc signing $APP_BUNDLE..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+echo "[OK] Built native macOS app: $APP_BUNDLE"

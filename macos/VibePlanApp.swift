@@ -1,0 +1,435 @@
+import Cocoa
+import WebKit
+
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKDownloadDelegate {
+    private let baseUrl = URL(string: "http://127.0.0.1:3456/?desktop=1")!
+    private let healthUrl = URL(string: "http://127.0.0.1:3456/api/state")!
+
+    private var webView: WKWebView!
+    private var floatingPanel: FloatingPanel!
+    private var studioWindow: NSWindow!
+    private var statusItem: NSStatusItem!
+    private var backendProcess: Process?
+    private var hitTestTimer: Timer?
+
+    private var currentLayoutMode = "dock"
+    private var currentDockState = "peek"
+    private var currentDockSide = "right"
+    private var currentHasModal = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        setupMainMenu()
+        setupStatusBar()
+        setupWebView()
+        setupWindows()
+        startHitTestTimer()
+
+        ensureBackendRunning { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.webView.load(URLRequest(url: self.baseUrl))
+                self.showFloatingPanel(activate: true)
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if currentLayoutMode == "full" {
+            showStudioWindow(activate: true)
+        } else {
+            showFloatingPanel(activate: true)
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hitTestTimer?.invalidate()
+        hitTestTimer = nil
+        if let proc = backendProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    // MARK: - Main Menu (Cmd+C/V/X/A/Z/Q in WKWebView)
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "关于 VibePlan Studio", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "退出 VibePlan Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(NSMenuItem(title: "撤销", action: Selector(("undo:")), keyEquivalent: "z"))
+        editMenu.addItem(NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z"))
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(NSMenuItem(title: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - Menu Bar Controller
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = statusItem.button {
+            if let img = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "VibePlan Studio") {
+                img.isTemplate = true
+                button.image = img
+            } else {
+                button.title = "VP"
+            }
+            button.toolTip = "VibePlan Studio"
+        }
+
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem(title: "显示 / 隐藏窗口", action: #selector(toggleVisibility), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "贴边悬浮窗", action: #selector(switchToDock), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "收起为极简竖条", action: #selector(switchToCollapsed), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "切换左右贴边", action: #selector(toggleDockSide), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "全屏工作台 · 组织架构", action: #selector(switchToOrg), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "全屏工作台 · 路线图谱", action: #selector(switchToGraph), keyEquivalent: ""))
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(NSMenuItem(title: "在浏览器中打开", action: #selector(openInBrowser), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "退出 VibePlan Studio", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+    }
+
+    // MARK: - WebView & Windows
+    private func setupWebView() {
+        let contentController = WKUserContentController()
+        contentController.add(self, name: "vibeplan")
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.autoresizingMask = [.width, .height]
+        webView.navigationDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+    }
+
+    private func setupWindows() {
+        floatingPanel = FloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 364, height: 740),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        floatingPanel.isOpaque = false
+        floatingPanel.backgroundColor = .clear
+        floatingPanel.hasShadow = false
+        floatingPanel.level = .floating
+        floatingPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        floatingPanel.isMovableByWindowBackground = false
+
+        let studioRect = NSRect(x: 0, y: 0, width: 1280, height: 840)
+        studioWindow = NSWindow(
+            contentRect: studioRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        studioWindow.title = "VibePlan Studio"
+        studioWindow.titlebarAppearsTransparent = true
+        studioWindow.titleVisibility = .hidden
+        studioWindow.backgroundColor = NSColor(red: 0.027, green: 0.043, blue: 0.078, alpha: 1.0)
+        studioWindow.minSize = NSSize(width: 960, height: 640)
+        studioWindow.delegate = self
+        studioWindow.isReleasedWhenClosed = false
+        studioWindow.center()
+    }
+
+    private func showFloatingPanel(activate: Bool) {
+        studioWindow.orderOut(nil)
+        if webView.superview !== floatingPanel.contentView {
+            floatingPanel.contentView = webView
+        }
+        updateFloatingFrame(animate: false)
+        floatingPanel.orderFrontRegardless()
+        if activate {
+            floatingPanel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func showStudioWindow(activate: Bool) {
+        floatingPanel.orderOut(nil)
+        if webView.superview !== studioWindow.contentView {
+            studioWindow.contentView = webView
+        }
+        studioWindow.makeKeyAndOrderFront(nil)
+        if activate {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func updateFloatingFrame(animate: Bool) {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let visible = screen.visibleFrame
+
+        let panelHeight = min(800, visible.height - 32)
+        let panelWidth = min(848, visible.width - 24)
+        let x = currentDockSide == "left" ? visible.minX : (visible.maxX - panelWidth)
+        let y = visible.midY - panelHeight / 2
+        let targetFrame = NSRect(x: x, y: y, width: panelWidth, height: panelHeight)
+
+        if floatingPanel.frame != targetFrame {
+            floatingPanel.setFrame(targetFrame, display: true, animate: false)
+            floatingPanel.invalidateShadow()
+        }
+        updateClickThrough()
+    }
+
+    private func startHitTestTimer() {
+        hitTestTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.025, repeats: true) { [weak self] _ in
+            self?.updateClickThrough()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hitTestTimer = timer
+    }
+
+    private func activeInteractiveScreenRect() -> NSRect {
+        let frame = floatingPanel.frame
+        if currentHasModal || currentDockState == "expanded" {
+            return frame
+        }
+        if currentDockState == "collapsed" {
+            let w: CGFloat = 76
+            let h: CGFloat = min(400, frame.height)
+            let x = currentDockSide == "left" ? frame.minX : (frame.maxX - w)
+            let y = frame.midY - h / 2
+            return NSRect(x: x, y: y, width: w, height: h)
+        }
+        let w: CGFloat = min(360, frame.width)
+        let x = currentDockSide == "left" ? frame.minX : (frame.maxX - w)
+        return NSRect(x: x, y: frame.minY, width: w, height: frame.height)
+    }
+
+    private func updateClickThrough() {
+        guard currentLayoutMode == "dock", floatingPanel.isVisible else {
+            if floatingPanel.ignoresMouseEvents {
+                floatingPanel.ignoresMouseEvents = false
+            }
+            return
+        }
+        let inside = activeInteractiveScreenRect().contains(NSEvent.mouseLocation)
+        let shouldIgnore = !inside
+        if floatingPanel.ignoresMouseEvents != shouldIgnore {
+            floatingPanel.ignoresMouseEvents = shouldIgnore
+        }
+    }
+
+    // MARK: - NSWindowDelegate
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if sender === studioWindow {
+            sendDesktopCommand("dock")
+            return false
+        }
+        return true
+    }
+
+    // MARK: - WKScriptMessageHandler
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "vibeplan", let body = message.body as? [String: Any] else { return }
+        let layoutMode = (body["layoutMode"] as? String) ?? "dock"
+        let dockState = (body["dockState"] as? String) ?? "peek"
+        let dockSide = (body["dockSide"] as? String) ?? "right"
+        let hasModal = (body["hasModal"] as? Bool) ?? false
+
+        let modeChanged = layoutMode != currentLayoutMode
+        let sideChanged = dockSide != currentDockSide
+        currentLayoutMode = layoutMode
+        currentDockState = dockState
+        currentDockSide = dockSide
+        currentHasModal = hasModal
+
+        if layoutMode == "full" {
+            if modeChanged || !studioWindow.isVisible {
+                showStudioWindow(activate: true)
+            }
+        } else {
+            if modeChanged || !floatingPanel.isVisible {
+                showFloatingPanel(activate: true)
+            } else if sideChanged {
+                updateFloatingFrame(animate: false)
+            } else {
+                updateClickThrough()
+            }
+        }
+    }
+
+    // MARK: - WKNavigationDelegate & WKDownloadDelegate (Export MD)
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String,
+        completionHandler: @escaping (URL?) -> Void
+    ) {
+        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+        let dest = downloadsDir.appendingPathComponent(suggestedFilename)
+        try? FileManager.default.removeItem(at: dest)
+        completionHandler(dest)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        if let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            let file = downloadsDir.appendingPathComponent("vibeplan-roadmap.md")
+            if FileManager.default.fileExists(atPath: file.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+            }
+        }
+    }
+
+    // MARK: - Menu Actions
+    private func sendDesktopCommand(_ cmd: String) {
+        webView.evaluateJavaScript("window.__vibeplanDesktopCommand && window.__vibeplanDesktopCommand('\(cmd)');", completionHandler: nil)
+    }
+
+    @objc private func toggleVisibility() {
+        if currentLayoutMode == "full" {
+            if studioWindow.isVisible { studioWindow.orderOut(nil) } else { showStudioWindow(activate: true) }
+        } else {
+            if floatingPanel.isVisible { floatingPanel.orderOut(nil) } else { showFloatingPanel(activate: true) }
+        }
+    }
+
+    @objc private func switchToDock() {
+        sendDesktopCommand("dock")
+        showFloatingPanel(activate: true)
+    }
+
+    @objc private func switchToCollapsed() {
+        sendDesktopCommand("collapsed")
+        showFloatingPanel(activate: true)
+    }
+
+    @objc private func toggleDockSide() {
+        sendDesktopCommand("toggleSide")
+    }
+
+    @objc private func switchToOrg() {
+        sendDesktopCommand("org")
+        showStudioWindow(activate: true)
+    }
+
+    @objc private func switchToGraph() {
+        sendDesktopCommand("graph")
+        showStudioWindow(activate: true)
+    }
+
+    @objc private func openInBrowser() {
+        if let url = URL(string: "http://127.0.0.1:3456/") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Backend Auto-Wake
+    private func probeHealth() -> Bool {
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        var req = URLRequest(url: healthUrl)
+        req.timeoutInterval = 0.8
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 1.0)
+        return ok
+    }
+
+    private func ensureBackendRunning(completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            if self.probeHealth() {
+                completion()
+                return
+            }
+
+            let info = Bundle.main.infoDictionary ?? [:]
+            let projectDir = (info["VibePlanProjectDir"] as? String)
+                ?? Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
+            let configuredNode = info["VibePlanNodeBin"] as? String
+            let pnpmNode = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/pnpm/bin/node").path
+            let candidates = [
+                configuredNode,
+                pnpmNode,
+                "/opt/homebrew/bin/node",
+                "/usr/local/bin/node",
+            ].compactMap { $0 }
+
+            if let nodeBin = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+                let serverScript = URL(fileURLWithPath: projectDir).appendingPathComponent("server/server.mjs").path
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: nodeBin)
+                proc.arguments = [serverScript]
+                proc.currentDirectoryURL = URL(fileURLWithPath: projectDir)
+
+                let dataDir = URL(fileURLWithPath: projectDir).appendingPathComponent("data")
+                try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+                let logPath = dataDir.appendingPathComponent("vibeplan-studio.log").path
+                FileManager.default.createFile(atPath: logPath, contents: nil)
+                if let fh = FileHandle(forWritingAtPath: logPath) {
+                    fh.seekToEndOfFile()
+                    proc.standardOutput = fh
+                    proc.standardError = fh
+                }
+
+                try? proc.run()
+                self.backendProcess = proc
+
+                for _ in 0..<25 {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    if self.probeHealth() { break }
+                }
+            }
+            completion()
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

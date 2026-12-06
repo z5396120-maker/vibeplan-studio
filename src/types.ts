@@ -1,0 +1,216 @@
+export type ModelTier = 'flagship' | 'balanced' | 'fast';
+
+export type AgentStatus = 'idle' | 'planning' | 'working' | 'waiting_human' | 'reviewing';
+
+export interface Agent {
+  id: string;
+  name: string;
+  role: 'master' | 'sub';
+  title: string;
+  model: string;
+  tier: ModelTier;
+  status: AgentStatus;
+  avatarColor: string;
+  departmentId?: string;
+  reportsToAgentId?: string;
+  currentTaskId?: string;
+  currentTrackId?: string;
+  createdAt: string;
+}
+
+export interface Department {
+  id: string;
+  name: string;
+  kind: 'execution' | 'review' | 'custom';
+  color: string;
+  leadAgentId?: string;
+  description: string;
+}
+
+export interface CommChannel {
+  id: string;
+  fromId: string;
+  toId: string;
+  direction: 'one_way' | 'two_way';
+  rule: string;
+  enabled: boolean;
+}
+
+export interface ModelQuota {
+  model: string;
+  provider: string;
+  remainingPct: number;
+  remainingLabel: string;
+  resetLabel: string;
+  usageLastHourTokens: number;
+  usageLastHourCalls: number;
+  hourlyBuckets: number[];
+}
+
+export interface Milestone {
+  id: string;
+  code: string;
+  title: string;
+  summary: string;
+  order: number;
+}
+
+export interface Epic {
+  id: string;
+  milestoneId: string;
+  code: string;
+  title: string;
+  goal: string;
+  ownerAgentId: string;
+  order: number;
+}
+
+export type TrackStatus =
+  | 'pending'
+  | 'running'
+  | 'needs_input'
+  | 'review_ready'
+  | 'done'
+  | 'superseded';
+
+export interface PendingPrompt {
+  id: string;
+  agentId: string;
+  kind: 'decision' | 'review';
+  title: string;
+  message: string;
+  options?: string[];
+  createdAt: string;
+}
+
+export interface TrackLog {
+  id: string;
+  timestamp: string;
+  agentId: string;
+  type: 'info' | 'supervisor' | 'warning' | 'decision' | 'fork';
+  message: string;
+}
+
+export interface Track {
+  id: string;
+  epicId: string;
+  code: string;
+  title: string;
+  description: string;
+  version: number;
+  lineageId: string;
+  status: TrackStatus;
+  supersedesTrackId?: string;
+  supersededByTrackId?: string;
+  changeReason?: string;
+  modifiedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  supersededAt?: string;
+  pendingPrompt?: PendingPrompt;
+  logs: TrackLog[];
+}
+
+export type TaskStatus = 'todo' | 'running' | 'blocked' | 'done' | 'cancelled';
+
+export interface Task {
+  id: string;
+  trackId: string;
+  title: string;
+  detail: string;
+  assignedAgentId: string;
+  status: TaskStatus;
+  progress: number;
+  order: number;
+  outputSummary?: string;
+}
+
+export interface RevisionEvent {
+  id: string;
+  timestamp: string;
+  epicId: string;
+  oldTrackId: string;
+  newTrackId: string;
+  oldVersion: number;
+  newVersion: number;
+  reason: string;
+  actor: string;
+  addedTasks: string[];
+  removedTasks: string[];
+  keptTasks: string[];
+}
+
+export interface NotificationItem {
+  id: string;
+  trackId: string;
+  taskId?: string;
+  agentId: string;
+  kind: 'needs_input' | 'review_ready' | 'plan_forked' | 'task_done';
+  title: string;
+  message: string;
+  read: boolean;
+  resolved: boolean;
+  createdAt: string;
+}
+
+export interface LLMConfig {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  models: {
+    flagship: string;
+    balanced: string;
+    fast: string;
+  };
+}
+
+export interface MasterMessage {
+  id: string;
+  role: 'master' | 'user';
+  timestamp: string;
+  content: string;
+  relatedTrackId?: string;
+  kind?: 'brief' | 'decision' | 'review' | 'reply' | 'fork';
+  options?: string[];
+  resolved?: boolean;
+}
+
+export interface WorkspaceState {
+  projectName: string;
+  simulationRunning: boolean;
+  llmConfig: LLMConfig;
+  agents: Agent[];
+  departments: Department[];
+  commChannels: CommChannel[];
+  modelQuotas: ModelQuota[];
+  milestones: Milestone[];
+  epics: Epic[];
+  tracks: Track[];
+  tasks: Task[];
+  revisions: RevisionEvent[];
+  notifications: NotificationItem[];
+  masterMessages: MasterMessage[];
+}
+
+export const TIER_LABEL: Record<ModelTier, string> = {
+  flagship: '旗舰统筹',
+  balanced: '均衡主力',
+  fast: '轻量高速',
+};
+
+export const AGENT_STATUS_LABEL: Record<AgentStatus, string> = {
+  idle: '空闲待命',
+  planning: '全局规划中',
+  working: '执行中',
+  waiting_human: '等待人工交互',
+  reviewing: '提交验收中',
+};
+
+export const TRACK_STATUS_LABEL: Record<TrackStatus, string> = {
+  pending: '待启动',
+  running: '进行中',
+  needs_input: '需你交互',
+  review_ready: '待验收',
+  done: '已完成',
+  superseded: '已作废',
+};
