@@ -13,6 +13,9 @@ export interface Agent {
   avatarColor: string;
   departmentId?: string;
   reportsToAgentId?: string;
+  ownerMasterId?: string;
+  lifecycle?: 'active' | 'closed';
+  lastActiveTrackId?: string;
   currentTaskId?: string;
   currentTrackId?: string;
   createdAt: string;
@@ -39,12 +42,14 @@ export interface CommChannel {
 export interface ModelQuota {
   model: string;
   provider: string;
-  remainingPct: number;
+  remainingPct: number | null;
+  quotaKind?: 'provider' | 'usage_only';
   remainingLabel: string;
   resetLabel: string;
   usageLastHourTokens: number;
   usageLastHourCalls: number;
   hourlyBuckets: number[];
+  source?: string;
 }
 
 export interface Milestone {
@@ -97,6 +102,7 @@ export interface Track {
   code: string;
   title: string;
   description: string;
+  ownerAgentId?: string;
   version: number;
   lineageId: string;
   status: TrackStatus;
@@ -175,6 +181,26 @@ export interface MasterMessage {
   resolved?: boolean;
 }
 
+export interface AgentBusMessage {
+  id: string;
+  from: string;
+  to: string;
+  content: string;
+  kind: 'chat' | 'handoff' | 'review' | 'reply' | 'wake';
+  replyToId?: string;
+  trackId?: string;
+  readBy: string[];
+  wakeStatus?: 'none' | 'dispatched' | 'completed' | 'failed' | 'unavailable';
+  wakeOutput?: string;
+  createdAt: string;
+}
+
+export interface BusPeerCapability {
+  installed: boolean;
+  bin: string | null;
+  mode: 'bus+wake' | 'bus-only';
+}
+
 export interface WorkspaceState {
   projectName: string;
   simulationRunning: boolean;
@@ -190,6 +216,7 @@ export interface WorkspaceState {
   revisions: RevisionEvent[];
   notifications: NotificationItem[];
   masterMessages: MasterMessage[];
+  agentMessages?: AgentBusMessage[];
 }
 
 export const TIER_LABEL: Record<ModelTier, string> = {

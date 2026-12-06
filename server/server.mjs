@@ -3,6 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WorkspaceStore } from './store.mjs';
+import { syncLocalTelemetryIntoStore } from './local-telemetry.mjs';
+import {
+  sendBusMessage,
+  readBusInbox,
+  listBusMessages,
+  getBusCapabilities,
+  loadCustomPeers,
+  saveCustomPeers,
+} from './agent-bus.mjs';
 import {
   createFeaturePlan,
   spawnAgent,
@@ -23,6 +32,8 @@ import {
   exportWorkspaceMarkdown,
   quickStartPlan,
   addTaskToTrack,
+  clearWorkspace,
+  updateSubAgentLifecycle,
 } from './orchestrator.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -49,6 +60,25 @@ function syncSimTimer() {
 }
 
 syncSimTimer();
+
+function isLocalTelemetryEnabled() {
+  return process.env.VIBEPLAN_TELEMETRY_ENABLED !== '0' && !process.env.VIBEPLAN_DATA_FILE;
+}
+
+if (isLocalTelemetryEnabled()) {
+  try {
+    syncLocalTelemetryIntoStore(store);
+  } catch (err) {
+    console.error('[telemetry] initial sync error:', err);
+  }
+  setInterval(() => {
+    try {
+      syncLocalTelemetryIntoStore(store);
+    } catch (err) {
+      console.error('[telemetry] sync error:', err);
+    }
+  }, 10_000);
+}
 
 function sendJson(res, status, data) {
   const body = JSON.stringify(data);
@@ -137,6 +167,50 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, store.getState());
     }
 
+    if (req.method === 'GET' && pathname === '/api/bus/capabilities') {
+      return sendJson(res, 200, getBusCapabilities());
+    }
+
+    if (req.method === 'GET' && pathname === '/api/bus/peers') {
+      const peers = loadCustomPeers().map((p) => ({
+        ...p,
+        ...(p.apiKey ? { apiKey: '***' } : {}),
+      }));
+      return sendJson(res, 200, { peers });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/bus/peers') {
+      const body = await readBody(req);
+      const list = Array.isArray(body) ? body : body?.peers;
+      saveCustomPeers(list);
+      return sendJson(res, 200, { ok: true, capabilities: getBusCapabilities() });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/bus/messages') {
+      const peer = url.searchParams.get('peer') || undefined;
+      const limit = url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      return sendJson(res, 200, listBusMessages(store, { peer, limit }));
+    }
+
+    if (req.method === 'POST' && pathname === '/api/bus/send') {
+      const body = await readBody(req);
+      const result = await sendBusMessage(store, body);
+      return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/bus/inbox') {
+      const body = await readBody(req);
+      const waitSeconds = Math.max(0, Math.min(25, Number(body?.waitSeconds) || 0));
+      const deadline = Date.now() + waitSeconds * 1000;
+      while (true) {
+        const result = readBusInbox(store, body || {});
+        if (result.count > 0 || Date.now() >= deadline) {
+          return sendJson(res, 200, result);
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+
     if (req.method === 'GET' && pathname === '/api/export') {
       if (url.searchParams.get('format') === 'md') {
         const md = exportWorkspaceMarkdown(store.getState());
@@ -207,6 +281,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, agent);
     }
 
+    if (req.method === 'POST' && pathname === '/api/agents/lifecycle') {
+      const body = await readBody(req);
+      const result = updateSubAgentLifecycle(store, body);
+      return sendJson(res, 200, result);
+    }
+
     const forkMatch = pathname.match(/^\/api\/tracks\/([^/]+)\/fork$/);
     if (req.method === 'POST' && forkMatch) {
       const body = await readBody(req);
@@ -243,6 +323,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/workspace/init') {
       const body = await readBody(req);
       const state = initWorkspace(store, body);
+      syncSimTimer();
+      return sendJson(res, 200, state);
+    }
+
+    if (req.method === 'POST' && pathname === '/api/workspace/clear') {
+      const state = clearWorkspace(store);
       syncSimTimer();
       return sendJson(res, 200, state);
     }
@@ -317,10 +403,22 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, cfg);
     }
 
+    if (req.method === 'POST' && pathname === '/api/telemetry/refresh') {
+      const result = syncLocalTelemetryIntoStore(store);
+      return sendJson(res, 200, result);
+    }
+
     if (req.method === 'POST' && pathname === '/api/reset') {
-      const state = store.reset();
+      store.reset();
+      if (isLocalTelemetryEnabled()) {
+        try {
+          syncLocalTelemetryIntoStore(store);
+        } catch (err) {
+          console.error('[telemetry] reset sync error:', err);
+        }
+      }
       syncSimTimer();
-      return sendJson(res, 200, state);
+      return sendJson(res, 200, store.getState());
     }
 
     if (pathname.startsWith('/api/')) {

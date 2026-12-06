@@ -12,29 +12,22 @@ const BASE_URL = (process.env.VIBEPLAN_URL || 'http://127.0.0.1:3456').replace(/
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 
 const SERVER_INSTRUCTIONS = [
-  'VibePlan Studio is a live multi-agent engineering plan & progress board (http://127.0.0.1:3456/).',
-  'STRICT EXECUTION RULES:',
-  '1. Result-Only Communication: Do NOT output verbose step-by-step narration or process chitchat to the user. Report only concise final results (changed files, quantified test/build metrics, or concrete blockers).',
-  '2. Plan First: For any task with >= 2 steps, silently call `vibeplan_start_plan` first (steps[].title <= 14 chars, fill sourceClient).',
-  '3. Quantified Progress Scale (NEVER guess arbitrary %):',
-  '   - 0% (pending): not started',
-  '   - 15% (running): target files & scope located',
-  '   - 50% (running): core code/docs written',
-  '   - 80% (running): typecheck/build passed, awaiting final tests/review',
-  '   - 100% (done): all checks/tests passed (attach quantified result)',
-  '   - blocked: awaiting human decision (keep current % and provide options via `vibeplan_master_report`)',
-  '4. Concise Telemetry: Keep `outputSummary` <= 40 chars with quantified facts only (e.g. "改3文件 · tsc 0错 · 9/9 test pass").',
-  '5. Finish: Call `vibeplan_master_report` (kind: "review") once all steps reach 100%.',
+  'VibePlan Studio board: http://127.0.0.1:3456/.',
+  'Rules:',
+  '1. Output concise final results only (no process narration).',
+  '2. Tasks >=2 steps: call vibeplan_start_plan once with real master(name,model) & sourceClient; set steps[].agent/org[] only for real collaborators (omit for solo); keep replaceWorkspace:true.',
+  '3. Low-token updates: call vibeplan_update on step done/blocked or batch updates[]; scale 0%/15%/50%/80%/100%; summary<=40 chars.',
+  '4. Finish via report + reportKind:"review" on final vibeplan_update.',
 ].join('\n');
 
 const PROMPTS = [
   {
     name: 'vibeplan_execute',
-    description: '按量化进度（0/15/50/80/100%）与极简结果规则通过 VibePlan MCP 执行任务',
+    description: '按低 Token 量化进度（0/15/50/80/100%）执行任务',
     arguments: [
       {
         name: 'task',
-        description: '需要执行的工程任务描述',
+        description: '工程任务描述',
         required: false,
       },
     ],
@@ -43,34 +36,13 @@ const PROMPTS = [
 
 const TOOLS = [
   {
-    name: 'vibeplan_get_state',
-    description:
-      'Get current project name, active tracks, tasks (IDs, titles, status, progress, assignees), unresolved alerts, and dashboard URL.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'vibeplan_start_plan',
-    description:
-      'Publish a new engineering plan (with ordered steps) to the live VibePlan Studio dashboard and get trackId + taskIds for live progress updates.',
+    description: 'Publish plan steps.',
     inputSchema: {
       type: 'object',
       required: ['planTitle', 'steps'],
       properties: {
-        projectName: { type: 'string', description: 'Optional project name' },
-        planTitle: { type: 'string', description: 'Title of the plan / track' },
-        planSummary: { type: 'string', description: 'Short summary of the goal' },
-        sourceClient: {
-          type: 'string',
-          description: 'Client name, e.g. "Claude Code" or "Codex App"',
-        },
-        replaceWorkspace: {
-          type: 'boolean',
-          description: 'If true (default), replaces current board tasks with this plan; if false, appends.',
-        },
+        planTitle: { type: 'string' },
         steps: {
           type: 'array',
           minItems: 1,
@@ -78,70 +50,85 @@ const TOOLS = [
             type: 'object',
             required: ['title'],
             properties: {
-              title: { type: 'string', description: 'Concise step title (<= 14 chars)' },
-              detail: { type: 'string' },
+              title: { type: 'string' },
               dept: { type: 'string', enum: ['execution', 'review'] },
-              agent: { type: 'string', description: 'Optional agent name (Nova, Pixel, Mint, Spark)' },
-              status: { type: 'string', enum: ['pending', 'running', 'blocked', 'done'] },
-              progress: { type: 'number', minimum: 0, maximum: 100 },
+              agent: { type: 'string' },
             },
           },
         },
+        projectName: { type: 'string' },
+        sourceClient: { type: 'string' },
+        master: {
+          type: 'object',
+          properties: { name: { type: 'string' }, model: { type: 'string' } },
+        },
+        org: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['dept'],
+            properties: {
+              dept: { type: 'string' },
+              kind: { type: 'string' },
+              agents: { type: 'array', items: { type: 'object' } },
+            },
+          },
+        },
+        replaceWorkspace: { type: 'boolean' },
       },
     },
   },
   {
-    name: 'vibeplan_update_task',
-    description:
-      'Update task status, quantified progress (0|15|50|80|100), and concise result-only outputSummary (<= 40 chars).',
+    name: 'vibeplan_update',
+    description: 'Update tasks/agents/report. Scale:0|15|50|80|100.',
     inputSchema: {
       type: 'object',
-      required: ['taskId'],
       properties: {
         taskId: { type: 'string' },
         status: { type: 'string', enum: ['pending', 'running', 'blocked', 'done'] },
-        progress: {
-          type: 'number',
-          minimum: 0,
-          maximum: 100,
-          description: 'Use objective milestone scale: 0 (pending), 15 (located), 50 (implemented), 80 (built), 100 (verified).',
-        },
-        outputSummary: {
-          type: 'string',
-          description: 'Quantified result-only fact <= 40 chars (e.g. "tsc 0错 · 9/9 test pass").',
-        },
-        tokensUsed: { type: 'number', minimum: 0 },
-      },
-    },
-  },
-  {
-    name: 'vibeplan_add_task',
-    description: 'Dynamically append a new task to an existing track on the live VibePlan board.',
-    inputSchema: {
-      type: 'object',
-      required: ['trackId', 'title'],
-      properties: {
-        trackId: { type: 'string' },
-        title: { type: 'string' },
-        detail: { type: 'string' },
-        agent: { type: 'string' },
-        dept: { type: 'string', enum: ['execution', 'review'] },
-        status: { type: 'string', enum: ['pending', 'running', 'blocked', 'done'] },
         progress: { type: 'number', minimum: 0, maximum: 100 },
+        summary: { type: 'string' },
+        updates: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['taskId'],
+            properties: {
+              taskId: { type: 'string' },
+              status: { type: 'string', enum: ['pending', 'running', 'blocked', 'done'] },
+              progress: { type: 'number', minimum: 0, maximum: 100 },
+              summary: { type: 'string' },
+            },
+          },
+        },
+        trackId: { type: 'string' },
+        addTask: {
+          type: 'object',
+          required: ['title'],
+          properties: {
+            title: { type: 'string' },
+            dept: { type: 'string', enum: ['execution', 'review'] },
+            agent: { type: 'string' },
+          },
+        },
+        report: { type: 'string' },
+        reportKind: { type: 'string', enum: ['report', 'decision', 'review'] },
+        options: { type: 'array', items: { type: 'string' } },
+        closeAgents: { type: 'array', items: { type: 'string' } },
+        reopenAgents: { type: 'array', items: { type: 'string' } },
       },
     },
   },
   {
     name: 'vibeplan_fork_plan',
-    description: 'Fork an existing track into a new version branch (superseding the old track) when changing plans.',
+    description: 'Fork track to new version.',
     inputSchema: {
       type: 'object',
-      required: ['trackId', 'title', 'changeReason', 'tasks'],
+      required: ['trackId', 'title', 'reason', 'tasks'],
       properties: {
         trackId: { type: 'string' },
         title: { type: 'string' },
-        description: { type: 'string' },
-        changeReason: { type: 'string' },
+        reason: { type: 'string' },
         tasks: {
           type: 'array',
           minItems: 1,
@@ -150,8 +137,7 @@ const TOOLS = [
             required: ['title'],
             properties: {
               title: { type: 'string' },
-              detail: { type: 'string' },
-              assignedAgentId: { type: 'string' },
+              agent: { type: 'string' },
             },
           },
         },
@@ -159,44 +145,35 @@ const TOOLS = [
     },
   },
   {
-    name: 'vibeplan_master_report',
-    description: 'Post a Master Agent report, review request, or decision prompt to the VibePlan chat & toast feed.',
+    name: 'vibeplan_state',
+    description: 'Get state, poll reply, or export md.',
     inputSchema: {
       type: 'object',
-      required: ['content'],
-      properties: {
-        content: { type: 'string' },
-        kind: { type: 'string', enum: ['report', 'decision', 'review', 'chat'] },
-        relatedTrackId: { type: 'string' },
-        options: {
-          type: 'array',
-          items: { type: 'string' },
-        },
-        pushToast: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'vibeplan_check_human_response',
-    description:
-      'Check if the human user has replied, approved, or rejected a track in the VibePlan UI (optionally polling up to 25s).',
-    inputSchema: {
-      type: 'object',
-      required: ['trackId'],
       properties: {
         trackId: { type: 'string' },
         waitSeconds: { type: 'number', minimum: 0, maximum: 25 },
-        sinceTimestamp: { type: 'string' },
+        format: { type: 'string', enum: ['json', 'md'] },
       },
     },
   },
   {
-    name: 'vibeplan_export_markdown',
-    description: 'Export the current VibePlan roadmap, organization, tasks, and model quotas as Markdown.',
+    name: 'vibeplan_bus',
+    description: 'Cross-agent messaging between claude, codex, gemini (send/inbox/list; wake:true invokes target CLI).',
     inputSchema: {
       type: 'object',
-      properties: {},
-      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['send', 'inbox', 'list'] },
+        from: { type: 'string' },
+        to: { type: 'string' },
+        content: { type: 'string' },
+        kind: { type: 'string', enum: ['chat', 'handoff', 'review', 'reply'] },
+        peer: { type: 'string' },
+        wake: { type: 'boolean' },
+        waitSeconds: { type: 'number', minimum: 0, maximum: 60 },
+        cwd: { type: 'string' },
+        trackId: { type: 'string' },
+      },
     },
   },
 ];
@@ -299,114 +276,306 @@ async function apiText(route) {
 }
 
 function summarizeState(state) {
-  const agentsById = new Map((state.agents || []).map((a) => [a.id, a]));
   const activeTracks = (state.tracks || []).filter((t) => t.status !== 'superseded');
   return {
-    boardUrl: `${BASE_URL}/`,
-    projectName: state.projectName,
-    activeTracks: activeTracks.map((tr) => ({
+    url: `${BASE_URL}/`,
+    project: state.projectName,
+    tracks: activeTracks.map((tr) => ({
       id: tr.id,
-      code: tr.code,
-      version: tr.version,
-      title: tr.title,
-      status: tr.status,
+      st: tr.status,
       tasks: (state.tasks || [])
         .filter((t) => t.trackId === tr.id)
         .sort((a, b) => (a.order || 0) - (b.order || 0))
         .map((t) => ({
           id: t.id,
-          title: t.title,
-          status: t.status,
-          progress: t.progress,
-          assignee: agentsById.get(t.assignedAgentId)?.name || t.assignedAgentId,
-          outputSummary: t.outputSummary || undefined,
+          t: t.title,
+          st: t.status,
+          pct: t.progress,
         })),
     })),
-    unresolvedNotifications: (state.notifications || []).filter((n) => !n.resolved).length,
+    alerts: (state.notifications || []).filter((n) => !n.resolved).length,
   };
+}
+
+async function checkHumanResponse({ trackId, waitSeconds = 0, sinceTimestamp }) {
+  const maxWaitMs = Math.max(0, Math.min(25, Number(waitSeconds) || 0)) * 1000;
+  const deadline = Date.now() + maxWaitMs;
+
+  while (true) {
+    const state = await apiJson('GET', '/api/state');
+    const track = (state.tracks || []).find((t) => t.id === trackId);
+    if (!track) {
+      throw new Error(`Track not found: ${trackId}`);
+    }
+    const userMessages = (state.masterMessages || []).filter(
+      (m) =>
+        m.role === 'user' &&
+        (!sinceTimestamp || (m.timestamp && m.timestamp > sinceTimestamp))
+    );
+    const latestUserMsg = userMessages[userMessages.length - 1] || null;
+    const resolved =
+      (track.status !== 'needs_input' && track.status !== 'review_ready') ||
+      Boolean(latestUserMsg);
+
+    if (resolved || Date.now() >= deadline) {
+      return {
+        trackId: track.id,
+        status: track.status,
+        resolved,
+        reply: latestUserMsg?.content || null,
+      };
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
 }
 
 async function handleToolCall(name, args = {}) {
   switch (name) {
-    case 'vibeplan_get_state': {
-      const state = await apiJson('GET', '/api/state');
-      return summarizeState(state);
-    }
     case 'vibeplan_start_plan': {
-      return await apiJson('POST', '/api/plans/quick-start', args);
+      const res = await apiJson('POST', '/api/plans/quick-start', args);
+      return {
+        ok: true,
+        trackId: res.track?.id,
+        tasks: (res.tasks || []).map((t) => ({ id: t.id, title: t.title })),
+        url: `${BASE_URL}/`,
+      };
     }
-    case 'vibeplan_update_task': {
-      const { taskId, ...rest } = args;
-      if (!taskId || typeof taskId !== 'string') {
-        throw new Error('taskId is required');
+    case 'vibeplan_update': {
+      const items = [];
+      if (args.taskId) {
+        items.push({
+          taskId: args.taskId,
+          status: args.status,
+          progress: args.progress,
+          summary: args.summary ?? args.outputSummary,
+          tokensUsed: args.tokensUsed,
+        });
       }
-      return await apiJson('POST', `/api/tasks/${encodeURIComponent(taskId)}/progress`, rest);
-    }
-    case 'vibeplan_add_task': {
-      const { trackId, ...rest } = args;
-      if (!trackId || typeof trackId !== 'string') {
-        throw new Error('trackId is required');
+      if (Array.isArray(args.updates)) {
+        for (const u of args.updates) {
+          if (u?.taskId) {
+            items.push({
+              taskId: u.taskId,
+              status: u.status,
+              progress: u.progress,
+              summary: u.summary ?? u.outputSummary,
+              tokensUsed: u.tokensUsed,
+            });
+          }
+        }
       }
-      return await apiJson('POST', `/api/tracks/${encodeURIComponent(trackId)}/tasks`, rest);
+
+      let updated = 0;
+      let pct;
+      let trackStatus;
+      let lastTrackId = args.trackId;
+
+      for (const item of items) {
+        const res = await apiJson(
+          'POST',
+          `/api/tasks/${encodeURIComponent(item.taskId)}/progress`,
+          {
+            status: item.status,
+            progress: item.progress,
+            outputSummary: item.summary,
+            tokensUsed: item.tokensUsed,
+          }
+        );
+        updated += 1;
+        pct = res.task?.progress ?? pct;
+        trackStatus = res.track?.status ?? trackStatus;
+        lastTrackId = res.track?.id ?? lastTrackId;
+      }
+
+      let addedTaskId;
+      if (args.addTask?.title) {
+        const targetTrackId = args.trackId || lastTrackId;
+        if (!targetTrackId) {
+          throw new Error('trackId is required for addTask');
+        }
+        const added = await apiJson(
+          'POST',
+          `/api/tracks/${encodeURIComponent(targetTrackId)}/tasks`,
+          args.addTask
+        );
+        addedTaskId = added.task?.id;
+        trackStatus = added.track?.status ?? trackStatus;
+      }
+
+      let reported = false;
+      if (args.report) {
+        await apiJson('POST', '/api/master/report', {
+          content: args.report,
+          kind: args.reportKind || 'report',
+          relatedTrackId: args.trackId || lastTrackId,
+          options: args.options,
+        });
+        reported = true;
+      }
+
+      let lifecycleUpdated = false;
+      if (
+        (Array.isArray(args.closeAgents) && args.closeAgents.length > 0) ||
+        (Array.isArray(args.reopenAgents) && args.reopenAgents.length > 0) ||
+        args.addAgent?.name
+      ) {
+        await apiJson('POST', '/api/agents/lifecycle', {
+          trackId: args.trackId || lastTrackId,
+          addAgent: args.addAgent,
+          closeAgents: args.closeAgents,
+          reopenAgents: args.reopenAgents,
+        });
+        lifecycleUpdated = true;
+      }
+
+      if (updated === 0 && !addedTaskId && !reported && !lifecycleUpdated) {
+        throw new Error('Provide taskId, updates[], addTask, report, or closeAgents/reopenAgents');
+      }
+
+      return {
+        ok: true,
+        updated,
+        ...(pct !== undefined ? { pct } : {}),
+        ...(trackStatus ? { trackStatus } : {}),
+        ...(addedTaskId ? { addedTaskId } : {}),
+        ...(reported ? { reported: true } : {}),
+        ...(lifecycleUpdated ? { lifecycleUpdated: true } : {}),
+      };
     }
     case 'vibeplan_fork_plan': {
-      const { trackId, title, description = '', changeReason, tasks } = args;
+      const { trackId, title, description = '', reason, changeReason, tasks } = args;
       if (!trackId || typeof trackId !== 'string') {
         throw new Error('trackId is required');
       }
       const state = await apiJson('GET', '/api/state');
       const fallbackAgentId =
         state.agents?.find((a) => a.role === 'sub')?.id || state.agents?.[0]?.id || 'agent-nova';
-      const normalizedTasks = (tasks || []).map((t) => ({
-        title: t.title,
-        detail: t.detail || t.title,
-        assignedAgentId: t.assignedAgentId || fallbackAgentId,
-      }));
-      return await apiJson('POST', `/api/tracks/${encodeURIComponent(trackId)}/fork`, {
+      const normalizedTasks = (tasks || []).map((t) => {
+        const matchedAgent = t.agent
+          ? state.agents?.find((a) => a.name.toLowerCase() === String(t.agent).toLowerCase())?.id
+          : undefined;
+        return {
+          title: t.title,
+          detail: t.detail || t.title,
+          assignedAgentId: t.assignedAgentId || matchedAgent || fallbackAgentId,
+        };
+      });
+      const res = await apiJson('POST', `/api/tracks/${encodeURIComponent(trackId)}/fork`, {
         title,
         description,
-        changeReason,
+        changeReason: reason || changeReason || 'Plan updated',
         tasks: normalizedTasks,
       });
+      return {
+        ok: true,
+        trackId: res.id,
+        version: res.version,
+      };
     }
-    case 'vibeplan_master_report': {
-      return await apiJson('POST', '/api/master/report', args);
+    case 'vibeplan_state': {
+      if (args.format === 'md') {
+        return await apiText('/api/export?format=md');
+      }
+      if (args.trackId) {
+        return await checkHumanResponse(args);
+      }
+      const state = await apiJson('GET', '/api/state');
+      return summarizeState(state);
     }
-    case 'vibeplan_check_human_response': {
-      const { trackId, waitSeconds = 0, sinceTimestamp } = args;
+    case 'vibeplan_bus': {
+      const action = args.action || 'list';
+      if (action === 'send') {
+        const res = await apiJson('POST', '/api/bus/send', {
+          from: args.from,
+          to: args.to,
+          content: args.content,
+          kind: args.kind,
+          wake: args.wake,
+          waitSeconds: args.waitSeconds,
+          cwd: args.cwd,
+          trackId: args.trackId,
+        });
+        return {
+          ok: true,
+          id: res.message?.id,
+          wakeStatus: res.wakeStatus,
+          ...(res.reply?.content ? { reply: res.reply.content } : {}),
+        };
+      }
+      if (action === 'inbox') {
+        const res = await apiJson('POST', '/api/bus/inbox', {
+          peer: args.peer || args.to || 'all',
+          waitSeconds: args.waitSeconds,
+          unreadOnly: args.unreadOnly,
+          markRead: args.markRead,
+        });
+        return {
+          peer: res.peer,
+          count: res.count,
+          msgs: (res.messages || []).map((m) => ({
+            id: m.id,
+            from: m.from,
+            to: m.to,
+            kind: m.kind,
+            content: m.content,
+            at: m.createdAt,
+          })),
+        };
+      }
+      const res = await apiJson(
+        'GET',
+        `/api/bus/messages${args.peer ? `?peer=${encodeURIComponent(args.peer)}` : ''}`
+      );
+      return {
+        caps: res.capabilities,
+        msgs: (res.messages || []).slice(-15).map((m) => ({
+          id: m.id,
+          from: m.from,
+          to: m.to,
+          kind: m.kind,
+          content: m.content,
+          wake: m.wakeStatus,
+        })),
+      };
+    }
+    // Silent backward-compatible aliases for legacy tool names
+    case 'vibeplan_get_state': {
+      const state = await apiJson('GET', '/api/state');
+      return summarizeState(state);
+    }
+    case 'vibeplan_update_task': {
+      const { taskId, ...rest } = args;
+      if (!taskId || typeof taskId !== 'string') {
+        throw new Error('taskId is required');
+      }
+      const res = await apiJson('POST', `/api/tasks/${encodeURIComponent(taskId)}/progress`, rest);
+      return {
+        ok: true,
+        pct: res.task?.progress,
+        trackStatus: res.track?.status,
+      };
+    }
+    case 'vibeplan_add_task': {
+      const { trackId, ...rest } = args;
       if (!trackId || typeof trackId !== 'string') {
         throw new Error('trackId is required');
       }
-      const maxWaitMs = Math.max(0, Math.min(25, Number(waitSeconds) || 0)) * 1000;
-      const deadline = Date.now() + maxWaitMs;
-
-      while (true) {
-        const state = await apiJson('GET', '/api/state');
-        const track = (state.tracks || []).find((t) => t.id === trackId);
-        if (!track) {
-          throw new Error(`Track not found: ${trackId}`);
-        }
-        const userMessages = (state.masterMessages || []).filter(
-          (m) =>
-            m.role === 'user' &&
-            (!sinceTimestamp || (m.timestamp && m.timestamp > sinceTimestamp))
-        );
-        const latestUserMsg = userMessages[userMessages.length - 1] || null;
-        const resolved =
-          (track.status !== 'needs_input' && track.status !== 'review_ready') ||
-          Boolean(latestUserMsg);
-
-        if (resolved || Date.now() >= deadline) {
-          return {
-            trackId: track.id,
-            status: track.status,
-            resolved,
-            latestUserMessage: latestUserMsg,
-            latestLogs: (track.logs || []).slice(-3),
-          };
-        }
-        await new Promise((r) => setTimeout(r, 1500));
+      const res = await apiJson('POST', `/api/tracks/${encodeURIComponent(trackId)}/tasks`, rest);
+      return {
+        ok: true,
+        taskId: res.task?.id,
+        trackStatus: res.track?.status,
+      };
+    }
+    case 'vibeplan_master_report': {
+      const res = await apiJson('POST', '/api/master/report', args);
+      return { ok: true, id: res.id };
+    }
+    case 'vibeplan_check_human_response': {
+      if (!args.trackId || typeof args.trackId !== 'string') {
+        throw new Error('trackId is required');
       }
+      return await checkHumanResponse(args);
     }
     case 'vibeplan_export_markdown': {
       return await apiText('/api/export?format=md');
@@ -492,7 +661,7 @@ async function handleRequest(msg) {
       const toolArgs = params?.arguments || {};
       try {
         const result = await handleToolCall(toolName, toolArgs);
-        const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+        const text = typeof result === 'string' ? result : JSON.stringify(result);
         if (!isNotification) {
           sendResult(id, {
             content: [{ type: 'text', text }],

@@ -33,6 +33,7 @@ export class WorkspaceStore {
         this.state = JSON.parse(raw);
         const defaults = createSeedState();
         this.state.masterMessages = this.state.masterMessages || [];
+        this.state.agentMessages = this.state.agentMessages || [];
         this.state.revisions = this.state.revisions || [];
         this.state.notifications = this.state.notifications || [];
         this.state.tracks = (this.state.tracks || []).map((t) => ({
@@ -72,6 +73,7 @@ export class WorkspaceStore {
 
   reset() {
     this.state = createSeedState();
+    this.state.agentMessages = this.state.agentMessages || [];
     this.save();
     this.emit('state', this.state);
     return this.state;
@@ -151,12 +153,49 @@ export class WorkspaceStore {
 
   syncAgentStatuses() {
     const tracksById = new Map(this.state.tracks.map((t) => [t.id, t]));
+    const masters = this.state.agents.filter((a) => a.role === 'master');
+
     for (const agent of this.state.agents) {
       if (agent.role === 'master') {
-        const hasRunning = this.state.tracks.some((t) => t.status === 'running');
-        agent.status = hasRunning ? 'planning' : 'idle';
+        const ownedSubIds = new Set(
+          this.state.agents
+            .filter(
+              (a) =>
+                a.role === 'sub' &&
+                (masters.length <= 1 ||
+                  a.ownerMasterId === agent.id ||
+                  a.reportsToAgentId === agent.id)
+            )
+            .map((a) => a.id)
+        );
+        const ownedTracks = this.state.tracks.filter((tr) => {
+          if (tr.status === 'superseded') return false;
+          if (masters.length <= 1 || tr.ownerAgentId === agent.id) return true;
+          return this.state.tasks.some(
+            (task) =>
+              task.trackId === tr.id &&
+              (task.assignedAgentId === agent.id || ownedSubIds.has(task.assignedAgentId))
+          );
+        });
+        const ownedTrackIds = new Set(ownedTracks.map((tr) => tr.id));
+        const hasRunning =
+          ownedTracks.some((tr) => tr.status === 'running') ||
+          this.state.tasks.some(
+            (task) => ownedTrackIds.has(task.trackId) && task.status === 'running'
+          );
+        const hasNeedsInput = ownedTracks.some((tr) => tr.status === 'needs_input');
+        const hasReviewReady = ownedTracks.some((tr) => tr.status === 'review_ready');
+
+        agent.status = hasRunning
+          ? 'working'
+          : hasNeedsInput
+          ? 'waiting_human'
+          : hasReviewReady
+          ? 'reviewing'
+          : 'idle';
         continue;
       }
+
       const assignedTasks = this.state.tasks.filter((task) => {
         if (task.assignedAgentId !== agent.id) return false;
         const tr = tracksById.get(task.trackId);
@@ -167,14 +206,21 @@ export class WorkspaceStore {
       const reviewTrack = this.state.tracks.find(
         (tr) => tr.status === 'review_ready' && tr.pendingPrompt?.agentId === agent.id
       );
-      if (blocked) {
-        agent.status = 'waiting_human';
-        agent.currentTaskId = blocked.id;
-        agent.currentTrackId = blocked.trackId;
-      } else if (running) {
+
+      if (running) {
+        agent.lifecycle = 'active';
+        agent.lastActiveTrackId = running.trackId;
         agent.status = 'working';
         agent.currentTaskId = running.id;
         agent.currentTrackId = running.trackId;
+      } else if (agent.lifecycle === 'closed') {
+        agent.status = 'idle';
+        agent.currentTaskId = undefined;
+        agent.currentTrackId = undefined;
+      } else if (blocked) {
+        agent.status = 'waiting_human';
+        agent.currentTaskId = blocked.id;
+        agent.currentTrackId = blocked.trackId;
       } else if (reviewTrack) {
         agent.status = 'reviewing';
         agent.currentTrackId = reviewTrack.id;

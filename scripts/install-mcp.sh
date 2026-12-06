@@ -75,6 +75,34 @@ EOF
   echo "[OK] Created $CODEX_CFG with 'vibeplan' MCP server."
 fi
 
+# 2b. Register into Gemini / Antigravity (~/.gemini/config/mcp_config.json) safely & idempotently
+GEMINI_CFG="$HOME/.gemini/config/mcp_config.json"
+if [ -d "$HOME/.gemini/config" ] || [ -f "$GEMINI_CFG" ]; then
+  mkdir -p "$HOME/.gemini/config"
+  if [ -f "$GEMINI_CFG" ] && [ ! -f "$GEMINI_CFG.bak" ]; then
+    cp "$GEMINI_CFG" "$GEMINI_CFG.bak"
+  fi
+  "$NODE_BIN" - "$GEMINI_CFG" "$NODE_BIN" "$MCP_SCRIPT" <<'EOF'
+import fs from 'node:fs';
+
+const [cfgPath, nodeBin, mcpScript] = process.argv.slice(2);
+let parsed = { mcpServers: {} };
+if (fs.existsSync(cfgPath)) {
+  const raw = fs.readFileSync(cfgPath, 'utf8').trim();
+  if (raw) parsed = JSON.parse(raw);
+}
+parsed.mcpServers = parsed.mcpServers && typeof parsed.mcpServers === 'object' ? parsed.mcpServers : {};
+parsed.mcpServers.vibeplan = {
+  command: nodeBin,
+  args: [mcpScript],
+};
+const tmp = `${cfgPath}.tmp`;
+fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+fs.renameSync(tmp, cfgPath);
+EOF
+  echo "[OK] Registered 'vibeplan' MCP server in Gemini/Antigravity ($GEMINI_CFG)."
+fi
+
 # 3. Sync quantified-progress & result-only rules into Claude Code & Codex global instruction files
 RULES_FILE="$ROOT_DIR/docs/VIBEPLAN_AGENT_RULES.md"
 if [ -f "$RULES_FILE" ]; then

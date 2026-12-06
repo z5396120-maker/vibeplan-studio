@@ -1,0 +1,23 @@
+{
+  "peers": [
+    {
+      "name": "local-qwen",
+      "type": "ollama",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5-coder:32b"
+    },
+    {
+      "name": "local-openai",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:1234/v1",
+      "model": "local-model",
+      "apiKey": "${LOCAL_AGENT_API_KEY}"
+    },
+    {
+      "name": "local-aider",
+      "type": "cli",
+      "command": "aider",
+      "args": ["--message", "{{prompt}}", "--yes-always"]
+    }
+  ]
+}

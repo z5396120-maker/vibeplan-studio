@@ -309,7 +309,11 @@ export default function App() {
                 departments={state.departments || []}
                 commChannels={state.commChannels || []}
                 modelQuotas={state.modelQuotas || []}
+                agentMessages={state.agentMessages || []}
                 selectedAgentId={selectedAgentId}
+                onSendBusMessage={async (payload) => {
+                  await api.sendBusMessage(payload);
+                }}
                 onCreateDepartment={async (payload) => {
                   await api.createDepartment(payload);
                 }}

@@ -1,27 +1,39 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   ArrowRight,
   Building2,
   Crown,
   Plus,
+  Send,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   AGENT_STATUS_LABEL,
   type Agent,
+  type AgentBusMessage,
+  type BusPeerCapability,
   type CommChannel,
   type Department,
   type ModelQuota,
 } from '../types';
+import { api } from '../api';
 
 interface OrgStructurePanelProps {
   agents: Agent[];
   departments: Department[];
   commChannels: CommChannel[];
   modelQuotas: ModelQuota[];
+  agentMessages?: AgentBusMessage[];
   selectedAgentId?: string | null;
+  onSendBusMessage?: (payload: {
+    from: string;
+    to: string;
+    content: string;
+    kind?: 'chat' | 'handoff' | 'review';
+    wake?: boolean;
+  }) => Promise<void>;
   onCreateDepartment: (payload: {
     name: string;
     kind: 'execution' | 'review' | 'custom';
@@ -56,7 +68,9 @@ export function OrgStructurePanel({
   departments,
   commChannels,
   modelQuotas,
+  agentMessages = [],
   selectedAgentId,
+  onSendBusMessage,
   onCreateDepartment,
   onUpdateAgentOrg,
   onCreateChannel,
@@ -76,6 +90,38 @@ export function OrgStructurePanel({
   const [toId, setToId] = useState(departments[0]?.id || '');
   const [direction, setDirection] = useState<'one_way' | 'two_way'>('one_way');
   const [rule, setRule] = useState('');
+  const [busCaps, setBusCaps] = useState<Record<string, BusPeerCapability>>({});
+  const [busFrom, setBusFrom] = useState('human');
+  const [busTo, setBusTo] = useState('claude');
+  const [busContent, setBusContent] = useState('');
+  const [busWake, setBusWake] = useState(false);
+  const [busSending, setBusSending] = useState(false);
+
+  useEffect(() => {
+    api
+      .getBusMessages()
+      .then((res) => setBusCaps(res.capabilities || {}))
+      .catch(() => {});
+  }, []);
+
+  const handleBusSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = busContent.trim();
+    if (!text || !onSendBusMessage || busSending) return;
+    setBusSending(true);
+    try {
+      await onSendBusMessage({
+        from: busFrom,
+        to: busTo,
+        content: text,
+        kind: 'chat',
+        wake: busWake,
+      });
+      setBusContent('');
+    } finally {
+      setBusSending(false);
+    }
+  };
 
   const master = agents.find((a) => a.role === 'master') || agents[0];
   const subAgents = agents.filter((a) => a.role === 'sub');
@@ -159,7 +205,13 @@ export function OrgStructurePanel({
           </div>
           <div className="org-node-meta">
             <span className="model-chip">{member.model}</span>
-            {quota && <span className="quota-mini-tag">余 {quota.remainingPct}%</span>}
+            {quota && (
+              <span className="quota-mini-tag">
+                {typeof quota.remainingPct === 'number'
+                  ? `余 ${quota.remainingPct}%`
+                  : quota.remainingLabel}
+              </span>
+            )}
           </div>
         </button>
 
@@ -283,7 +335,9 @@ export function OrgStructurePanel({
                       <span className="tier-pill tier-flagship">旗舰统筹</span>
                       {quotaMap.get(master.model) && (
                         <span className="quota-mini-tag">
-                          余 {quotaMap.get(master.model)!.remainingPct}%
+                          {typeof quotaMap.get(master.model)!.remainingPct === 'number'
+                            ? `余 ${quotaMap.get(master.model)!.remainingPct}%`
+                            : quotaMap.get(master.model)!.remainingLabel}
                         </span>
                       )}
                     </div>
@@ -291,7 +345,18 @@ export function OrgStructurePanel({
                 )}
 
                 {/* Level 2: Departments */}
-                {departments.length > 0 && (
+                {departments.length === 0 ? (
+                  <div
+                    style={{
+                      marginTop: 14,
+                      fontSize: 12,
+                      color: 'var(--text-muted)',
+                      textAlign: 'center',
+                    }}
+                  >
+                    当前由主控单独执行，暂无子部门或从属 Agent
+                  </div>
+                ) : (
                   <ul>
                     {departments.map((dept) => {
                       const deptMembers = subAgents.filter((a) => a.departmentId === dept.id);
@@ -392,6 +457,106 @@ export function OrgStructurePanel({
             </div>
           </div>
         )}
+
+        {/* Live Three-Agent Bus Panel (Claude <-> Codex <-> Gemini) */}
+        <section className="org-channels-panel bus-panel">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
+            <div>
+              <strong style={{ fontSize: 13.5 }}>三方通信总线 · Claude ↔ Codex ↔ Gemini</strong>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                三端通过统一 `vibeplan_bus` MCP 互通消息；检测到独立 CLI 时支持主动唤醒
+              </div>
+            </div>
+            <div className="bus-peer-pills">
+              {(Object.keys(busCaps).length > 0 ? Object.keys(busCaps) : ['claude', 'codex', 'gemini']).map((peer) => {
+                const cap = busCaps[peer];
+                return (
+                  <span
+                    key={peer}
+                    className={`bus-peer-pill ${cap?.installed ? 'is-wake' : ''}`}
+                    title={cap?.bin ? `Target: ${cap.bin}` : '通过 MCP 收件箱互通'}
+                  >
+                    <span className={`dot ${cap?.installed ? 'working' : 'idle'}`} />
+                    <strong style={{ textTransform: 'capitalize' }}>{peer}</strong>
+                    <span>{cap?.installed ? 'MCP + 自动唤醒' : 'MCP 邮箱'}</span>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="bus-feed">
+            {agentMessages.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--text-dim)', padding: '8px 4px' }}>
+                暂无跨端通信记录；任意一端调用 `vibeplan_bus` 或在下方发送即可互通。
+              </div>
+            ) : (
+              agentMessages.slice(-12).map((m) => (
+                <div key={m.id} className="bus-msg-card">
+                  <div className="bus-msg-head">
+                    <span className="bus-msg-route">
+                      <strong>@{m.from}</strong> → <strong>@{m.to}</strong>
+                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span className="tier-pill tier-balanced">{m.kind}</span>
+                      {m.wakeStatus && m.wakeStatus !== 'none' && (
+                        <span className="quota-mini-tag">wake: {m.wakeStatus}</span>
+                      )}
+                      <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>
+                        {new Date(m.createdAt).toLocaleTimeString()}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="bus-msg-body">{m.content}</div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {onSendBusMessage && (
+            <form className="bus-composer" onSubmit={handleBusSubmit}>
+              <select className="select" value={busFrom} onChange={(e) => setBusFrom(e.target.value)}>
+                <option value="human">我（Human）</option>
+                {(Object.keys(busCaps).length > 0 ? Object.keys(busCaps) : ['claude', 'codex', 'gemini']).map((peer) => (
+                  <option key={peer} value={peer}>
+                    @{peer}
+                  </option>
+                ))}
+              </select>
+              <span style={{ color: 'var(--text-dim)', fontSize: 12 }}>→</span>
+              <select className="select" value={busTo} onChange={(e) => setBusTo(e.target.value)}>
+                {(Object.keys(busCaps).length > 0 ? Object.keys(busCaps) : ['claude', 'codex', 'gemini']).map((peer) => (
+                  <option key={peer} value={peer}>
+                    @{peer}
+                  </option>
+                ))}
+                <option value="all">@all（广播）</option>
+              </select>
+              <input
+                className="input"
+                placeholder="发送跨端协作消息..."
+                value={busContent}
+                onChange={(e) => setBusContent(e.target.value)}
+              />
+              <label className="bus-wake-check" title="若目标已安装独立 CLI，立即拉起响应">
+                <input
+                  type="checkbox"
+                  checked={busWake}
+                  onChange={(e) => setBusWake(e.target.checked)}
+                />
+                <span>自动唤醒</span>
+              </label>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={busSending || !busContent.trim()}
+                style={{ whiteSpace: 'nowrap' }}
+              >
+                <Send size={12} /> 发送
+              </button>
+            </form>
+          )}
+        </section>
 
         {/* Communication Channels Configuration Strip */}
         <section className="org-channels-panel">

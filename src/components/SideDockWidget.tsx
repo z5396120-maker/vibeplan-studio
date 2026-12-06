@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
-  Briefcase,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -154,7 +153,9 @@ export function SideDockWidget({
   const [replyText, setReplyText] = useState('');
   const [chatInput, setChatInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [collapsedDepts, setCollapsedDepts] = useState<Record<string, boolean>>({});
+  const [selectedMasterId, setSelectedMasterId] = useState<string | null>(null);
+  const [planAutoExpanded, setPlanAutoExpanded] = useState(true);
+  const [showClosedSubs, setShowClosedSubs] = useState(false);
   const [expandedAgents, setExpandedAgents] = useState<Record<string, boolean>>({});
   const [showAllQuotas, setShowAllQuotas] = useState(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -180,38 +181,122 @@ export function SideDockWidget({
   const quotaByModel = new Map(modelQuotas.map((q) => [q.model, q]));
   const epicsById = new Map(epics.map((e) => [e.id, e]));
   const milestonesById = new Map(milestones.map((m) => [m.id, m]));
-  const master = agents.find((a) => a.role === 'master') || agents[0];
+  const masterAgents = agents.filter((a) => a.role === 'master');
+  const effectiveMasters = masterAgents.length > 0 ? masterAgents : agents.slice(0, 1);
+  const selectedMaster =
+    effectiveMasters.find((m) => m.id === selectedMasterId) || effectiveMasters[0] || null;
+  const master = selectedMaster;
   const subAgents = agents.filter((a) => a.role === 'sub');
 
-  const orderedSubAgents = [...subAgents].sort((a, b) => {
-    const da = a.departmentId || 'zzz';
-    const db = b.departmentId || 'zzz';
-    if (da !== db) return da.localeCompare(db);
-    const aSub = a.reportsToAgentId && a.reportsToAgentId !== master?.id ? 1 : 0;
-    const bSub = b.reportsToAgentId && b.reportsToAgentId !== master?.id ? 1 : 0;
-    return aSub - bSub;
-  });
-
   const unresolved = notifications.filter((n) => !n.resolved);
-  const activeTracks = tracks
+  const allActiveTracks = tracks
     .filter((t) => t.status !== 'superseded')
     .sort((a, b) => PRIORITY_ORDER[a.status] - PRIORITY_ORDER[b.status]);
-  const supersededTracks = tracks
+  const allSupersededTracks = tracks
     .filter((t) => t.status === 'superseded')
     .sort((a, b) => b.version - a.version);
 
-  const overallProgress =
-    activeTracks.length === 0
-      ? 0
-      : Math.round(
-          activeTracks.reduce(
-            (sum, tr) => sum + calcTrackProgress(tasks.filter((t) => t.trackId === tr.id)),
-            0
-          ) / activeTracks.length
-        );
+  const getMasterScope = (m: Agent | null) => {
+    if (!m) {
+      return {
+        mSubs: [] as Agent[],
+        mActiveTracks: allActiveTracks,
+        mSupersededTracks: allSupersededTracks,
+        mTrackIds: new Set(allActiveTracks.map((t) => t.id)),
+        mTasks: [] as Task[],
+        mProgress: 0,
+        mIsWorking: false,
+        mHasAlert: false,
+      };
+    }
+    const isSingle = effectiveMasters.length <= 1;
+    const directSubIds = new Set(
+      subAgents
+        .filter((a) => isSingle || a.ownerMasterId === m.id || a.reportsToAgentId === m.id)
+        .map((a) => a.id)
+    );
+    const mActiveTracks = allActiveTracks.filter((tr) => {
+      if (isSingle || tr.ownerAgentId === m.id) return true;
+      return tasks.some(
+        (t) =>
+          t.trackId === tr.id &&
+          (t.assignedAgentId === m.id || directSubIds.has(t.assignedAgentId))
+      );
+    });
+    const mTrackIds = new Set(mActiveTracks.map((t) => t.id));
+    const mSupersededTracks = allSupersededTracks.filter(
+      (tr) => isSingle || tr.ownerAgentId === m.id
+    );
+    const mTasks = tasks
+      .filter((t) => mTrackIds.has(t.trackId) && t.status !== 'cancelled')
+      .sort((a, b) => (a.order || 0) - (b.order || 0));
+
+    const assignedSubIds = new Set(mTasks.map((t) => t.assignedAgentId));
+    const mSubs = subAgents
+      .filter(
+        (a) =>
+          isSingle ||
+          a.ownerMasterId === m.id ||
+          a.reportsToAgentId === m.id ||
+          assignedSubIds.has(a.id)
+      )
+      .sort((a, b) => {
+        const da = a.departmentId || 'zzz';
+        const db = b.departmentId || 'zzz';
+        if (da !== db) return da.localeCompare(db);
+        return a.name.localeCompare(b.name);
+      });
+
+    const mProgress =
+      mActiveTracks.length === 0
+        ? 0
+        : Math.round(
+            mActiveTracks.reduce(
+              (sum, tr) => sum + calcTrackProgress(tasks.filter((t) => t.trackId === tr.id)),
+              0
+            ) / mActiveTracks.length
+          );
+    const mIsWorking =
+      mTasks.some((t) => t.status === 'running') || m.status === 'working';
+    const mHasAlert =
+      mActiveTracks.some((tr) => tr.status === 'needs_input') ||
+      unresolved.some((n) => mTrackIds.has(n.trackId));
+
+    return {
+      mSubs,
+      mActiveTracks,
+      mSupersededTracks,
+      mTrackIds,
+      mTasks,
+      mProgress,
+      mIsWorking,
+      mHasAlert,
+    };
+  };
+
+  const selectedScope = getMasterScope(selectedMaster);
+  const activeTracks = selectedScope.mActiveTracks;
+  const supersededTracks = selectedScope.mSupersededTracks;
+  const overallProgress = selectedScope.mProgress;
 
   const isTucked = dockState === 'collapsed';
   const showPopover = dockState === 'expanded' && effectiveBookmark !== null;
+
+  const selectMaster = (masterId: string, openPanel = true) => {
+    setSelectedMasterId(masterId);
+    setPlanAutoExpanded(true);
+    onSelectTrack(null);
+    if (openPanel && isTucked) {
+      onChangeDockState('peek');
+    }
+  };
+
+  const shortMasterBadge = (name: string) => {
+    const clean = name.replace(/\s*Agent\s*/i, '').trim();
+    if (/claude/i.test(clean)) return 'Claude';
+    if (/codex/i.test(clean)) return 'Codex';
+    return clean.slice(0, 6) || '主控';
+  };
 
   const openBookmark = (target: BookmarkTarget) => {
     if (target?.kind !== 'master') {
@@ -295,17 +380,22 @@ export function SideDockWidget({
     ? tracks.find((t) => t.id === selectedTrackId) || null
     : null;
 
-  const shortModelName = (m: string) => {
-    if (m.includes('Opus')) return 'Opus';
-    if (m.includes('Sonnet')) return 'Sonnet';
-    if (m.includes('Haiku')) return 'Haiku';
-    if (m.includes('Gemini 3 Pro') || m.includes('Pro')) return 'G-Pro';
-    if (m.includes('Gemini 3 Flash') || m.includes('Flash')) return 'Flash';
-    return m.replace('Claude ', '').replace('Gemini ', 'G-');
+  const compactModelLabel = (m: string) => {
+    const lower = m.toLowerCase();
+    if (lower.startsWith('gpt-')) {
+      return m
+        .replace(/^gpt-/i, 'GPT-')
+        .replace(/-sol$/i, ' Sol')
+        .replace(/-codex$/i, ' Codex');
+    }
+    if (lower.startsWith('claude-')) {
+      const parts = m.replace(/^claude-/i, '').split('-');
+      const family = parts[0] ? parts[0][0].toUpperCase() + parts[0].slice(1) : 'Claude';
+      const ver = parts.slice(1).join('.');
+      return ver ? `${family} ${ver}` : family;
+    }
+    return m.replace('Claude ', '').replace('Gemini 3 ', 'Gemini ');
   };
-
-  const compactModelLabel = (m: string) =>
-    m.replace('Claude ', '').replace('Gemini 3 ', 'Gemini ');
 
   return (
     <div className={`bookmark-dock-root ${dockSide} ${showPopover ? 'has-popover' : ''}`}>
@@ -952,18 +1042,22 @@ export function SideDockWidget({
                 {quota && (
                   <div className="agent-quota-bar">
                     <span>
-                      剩余 {quota.remainingLabel} · 过去1h：{Math.round((quota.usageLastHourTokens || 0) / 1000)}K tok
+                      {quota.remainingLabel} · 过去1h：{Math.round((quota.usageLastHourTokens || 0) / 1000)}K tok
                     </span>
-                    <strong style={{ color: quotaTone(quota.remainingPct) }}>
-                      {quota.remainingPct}%
-                    </strong>
+                    {typeof quota.remainingPct === 'number' ? (
+                      <strong style={{ color: quotaTone(quota.remainingPct) }}>
+                        {quota.remainingPct}%
+                      </strong>
+                    ) : (
+                      <strong style={{ color: 'var(--text-muted)', fontSize: 11 }}>实测用量</strong>
+                    )}
                   </div>
                 )}
 
                 <div className="popover-body">
                   {info.tasks.length === 0 ? (
                     <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '12px 0' }}>
-                      当前无待执行小计划，等待主控 {master?.name || 'Atlas'} 调度。
+                      当前无待执行小计划，等待主控 {master?.name || '主控'} 调度。
                     </div>
                   ) : (
                     <div className="dock-plan-steps">
@@ -1008,78 +1102,51 @@ export function SideDockWidget({
           <button
             className="dock-rail-icon-btn"
             onClick={() => onChangeDockState('peek')}
-            title="展开主控与部门面板"
+            title="展开主控与任务面板"
           >
             <ChevronsUpDown size={14} />
           </button>
 
-          {master && (
-            <button
-              className="dock-rail-node master"
-              onClick={() => {
-                onChangeDockState('expanded');
-                setActiveBookmark({ kind: 'master' });
-              }}
-              title={`${master.name} · 主控 Agent (${overallProgress}%)`}
-            >
-              <span className="dock-rail-badge master">
-                <Crown size={13} color="#ffffff" />
-              </span>
-              {unresolved.length > 0 && <span className="dock-rail-dot" />}
-              <span className="dock-rail-bar">
-                <span
-                  className="dock-rail-bar-fill blue"
-                  style={{ height: `${overallProgress}%` }}
-                />
-              </span>
-            </button>
-          )}
-
-          {departments.map((dept) => {
-            const deptMembers = orderedSubAgents.filter((a) => a.departmentId === dept.id);
-            const activeTrackIds = new Set(activeTracks.map((t) => t.id));
-            const memberIds = new Set(deptMembers.map((m) => m.id));
-            const deptTasks = tasks.filter(
-              (t) =>
-                memberIds.has(t.assignedAgentId) &&
-                activeTrackIds.has(t.trackId) &&
-                t.status !== 'cancelled'
-            );
-            const deptPct =
-              deptTasks.length === 0
-                ? 0
-                : Math.round(deptTasks.reduce((s, t) => s + t.progress, 0) / deptTasks.length);
-            const isReview = dept.kind === 'review';
-
+          {effectiveMasters.map((m) => {
+            const scope = getMasterScope(m);
+            const isSelected = selectedMaster?.id === m.id;
+            const accent = m.avatarColor || '#3b82f6';
             return (
               <button
-                key={dept.id}
-                className="dock-rail-node"
-                onClick={() => onChangeDockState('peek')}
-                title={`${dept.name} · ${deptPct}%`}
+                key={m.id}
+                className={`dock-rail-node master ${isSelected ? 'is-active' : ''} ${
+                  scope.mIsWorking ? 'is-working-breathe' : ''
+                }`}
+                onClick={() => selectMaster(m.id, true)}
+                title={`${m.name} (${m.model}) · ${scope.mProgress}% · 点击展开计划`}
               >
                 <span
-                  className="dock-rail-badge"
-                  style={{ background: `${dept.color}24`, color: dept.color }}
+                  className="dock-rail-badge master"
+                  style={{
+                    background: `linear-gradient(180deg, ${accent} 0%, #1d4ed8 100%)`,
+                  }}
                 >
-                  {isReview ? <Shield size={13} /> : <Briefcase size={13} />}
+                  <Crown size={12} color="#ffffff" />
                 </span>
+                <span className="dock-rail-master-tag">{shortMasterBadge(m.name)}</span>
+                {scope.mIsWorking && <span className="dock-rail-live-dot" />}
+                {scope.mHasAlert && <span className="dock-rail-dot" />}
                 <span className="dock-rail-bar">
                   <span
-                    className="dock-rail-bar-fill"
-                    style={{ height: `${deptPct}%`, background: dept.color }}
+                    className="dock-rail-bar-fill blue"
+                    style={{ height: `${scope.mProgress}%`, background: accent }}
                   />
                 </span>
               </button>
             );
           })}
 
-          <div className="dock-rail-quotas" title="模型剩余额度">
+          <div className="dock-rail-quotas" title="模型额度">
             {modelQuotas.slice(0, 3).map((q, idx) => (
               <div key={q.model} className="dock-rail-qtrack">
                 <div
                   className={`dock-rail-qfill q-${idx}`}
-                  style={{ width: `${q.remainingPct}%` }}
+                  style={{ width: `${typeof q.remainingPct === 'number' ? q.remainingPct : 100}%` }}
                 />
               </div>
             ))}
@@ -1133,14 +1200,38 @@ export function SideDockWidget({
             </div>
           </div>
 
-          {/* Hero Master Agent Card */}
+          {/* Parallel Master Switcher (only shown when >= 2 Master Agents run in parallel) */}
+          {effectiveMasters.length > 1 && (
+            <div className="dock-master-switcher">
+              {effectiveMasters.map((m) => {
+                const scope = getMasterScope(m);
+                const active = selectedMaster?.id === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    className={`dock-master-tab ${active ? 'is-active' : ''} ${
+                      scope.mIsWorking ? 'is-working-breathe' : ''
+                    }`}
+                    onClick={() => selectMaster(m.id, false)}
+                    title={`切换查看 ${m.name} 的计划与 Sub-Agent`}
+                  >
+                    {scope.mIsWorking && <span className="dock-live-pulse-dot" />}
+                    <span className="dock-master-tab-name">{m.name}</span>
+                    <span className="dock-master-tab-pct">{scope.mProgress}%</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Hero Selected Master Agent Card */}
           {master && (
             <button
               className={`dock-master-hero ${
                 effectiveBookmark?.kind === 'master' ? 'is-selected' : ''
-              }`}
+              } ${selectedScope.mIsWorking ? 'is-working-breathe' : ''}`}
               onClick={() => openBookmark({ kind: 'master' })}
-              title={`${master.name} · ${master.model} · 点开查看计划列表与主控对话`}
+              title={`${master.name} · ${master.model} · 点开查看计划详情与对话`}
             >
               <div className="dock-master-top">
                 <div className="dock-master-left">
@@ -1149,9 +1240,10 @@ export function SideDockWidget({
                   </span>
                   <div className="dock-master-titles">
                     <span className="dock-master-name">
-                      主控 Agent
-                      <span className="dock-master-sub">{master.name}</span>
-                      {unresolved.length > 0 && <span className="dock-master-dot" />}
+                      {master.name}
+                      <span className="dock-master-sub">{compactModelLabel(master.model)}</span>
+                      {selectedScope.mIsWorking && <span className="dock-live-pulse-dot" />}
+                      {selectedScope.mHasAlert && <span className="dock-master-dot" />}
                     </span>
                   </div>
                 </div>
@@ -1162,175 +1254,272 @@ export function SideDockWidget({
               </div>
               <div className="dock-master-progress-track">
                 <div
-                  className="dock-master-progress-fill"
+                  className={`dock-master-progress-fill ${
+                    selectedScope.mIsWorking ? 'is-working-breathe' : ''
+                  }`}
                   style={{ width: `${overallProgress}%` }}
                 />
               </div>
             </button>
           )}
 
-          {/* Hierarchical Department -> Agent -> Task Tree */}
+          {/* Auto-Dropdown Plan & Dynamic Sub-Agents */}
           <div className="dock-tree-scroll">
-            {departments.map((dept) => {
-              const deptMembers = orderedSubAgents.filter((a) => a.departmentId === dept.id);
-              const activeTrackIds = new Set(activeTracks.map((t) => t.id));
-              const memberIds = new Set(deptMembers.map((m) => m.id));
-              const deptTasks = tasks.filter(
-                (t) =>
-                  memberIds.has(t.assignedAgentId) &&
-                  activeTrackIds.has(t.trackId) &&
-                  t.status !== 'cancelled'
+            {selectedScope.mActiveTracks.length === 0 ? (
+              <div className="dock-empty-plan">
+                {master?.name || '主控'} 暂无进行中计划，等待通过 MCP 同步。
+              </div>
+            ) : (
+              <div className="dock-master-plan-dropdown">
+                <button
+                  className="dock-plan-drop-head"
+                  onClick={() => setPlanAutoExpanded((v) => !v)}
+                >
+                  <div className="dock-plan-drop-left">
+                    {planAutoExpanded ? (
+                      <ChevronDown size={13} className="dock-chevron-muted" />
+                    ) : (
+                      <ChevronRight size={13} className="dock-chevron-muted" />
+                    )}
+                    <span className="dock-plan-drop-title">
+                      {selectedScope.mActiveTracks[0].code} · {selectedScope.mActiveTracks[0].title}
+                    </span>
+                  </div>
+                  <span className="dock-plan-drop-meta">
+                    {selectedScope.mTasks.filter((t) => t.status === 'done').length}/
+                    {selectedScope.mTasks.length}
+                  </span>
+                </button>
+
+                {planAutoExpanded && (
+                  <div className="dock-task-subtree">
+                    {selectedScope.mTasks.map((task) => {
+                      const assignee = agentsById.get(task.assignedAgentId);
+                      const isSubTask = assignee && assignee.role === 'sub';
+                      const statusLabel =
+                        task.status === 'done'
+                          ? '已完成'
+                          : task.status === 'running'
+                          ? `${task.progress}%`
+                          : task.status === 'blocked'
+                          ? '需拍板'
+                          : '待执行';
+
+                      return (
+                        <button
+                          key={task.id}
+                          className={`dock-task-leaf is-${task.status} ${
+                            task.status === 'running' ? 'is-working-breathe' : ''
+                          }`}
+                          onClick={() => {
+                            setActiveBookmark({ kind: 'master' });
+                            setDetailTab('plan');
+                            onSelectTrack(task.trackId);
+                            onChangeDockState('expanded');
+                          }}
+                          title={`${task.title}${assignee ? ` · ${assignee.name}` : ''} (${task.progress}%)`}
+                        >
+                          <span className="dock-task-left">
+                            <span className={`dock-task-glyph is-${task.status}`}>
+                              {task.status === 'done' ? <Check size={9} strokeWidth={3} /> : null}
+                            </span>
+                            <span className="dock-task-title">{task.title}</span>
+                          </span>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                            {isSubTask && (
+                              <span className="dock-task-assignee-tag">{assignee.name}</span>
+                            )}
+                            <span className={`dock-task-pill is-${task.status}`}>
+                              {statusLabel}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Dynamic Sub-Agents: ONLY show active/invoked/re-opened sub-agents for this Master/task */}
+            {(() => {
+              const activeDynamicSubs = selectedScope.mSubs.filter((sub) => {
+                if (sub.lifecycle === 'closed') return false;
+                if (
+                  sub.status === 'working' ||
+                  sub.status === 'waiting_human' ||
+                  sub.status === 'reviewing'
+                ) {
+                  return true;
+                }
+                if (selectedScope.mTasks.some((t) => t.assignedAgentId === sub.id)) {
+                  return true;
+                }
+                if (sub.lastActiveTrackId && selectedScope.mTrackIds.has(sub.lastActiveTrackId)) {
+                  return true;
+                }
+                return false;
+              });
+
+              const activeSubIds = new Set(activeDynamicSubs.map((s) => s.id));
+              const closedSubs = selectedScope.mSubs.filter(
+                (sub) => sub.lifecycle === 'closed' && !activeSubIds.has(sub.id)
               );
-              const deptPct =
-                deptTasks.length === 0
-                  ? 0
-                  : Math.round(deptTasks.reduce((s, t) => s + t.progress, 0) / deptTasks.length);
-              const isDeptCollapsed = Boolean(collapsedDepts[dept.id]);
-              const isReview = dept.kind === 'review';
 
               return (
-                <div key={dept.id} className="dock-dept-group">
-                  <button
-                    className="dock-dept-header"
-                    onClick={() =>
-                      setCollapsedDepts((prev) => ({ ...prev, [dept.id]: !prev[dept.id] }))
-                    }
-                  >
-                    <div className="dock-dept-left">
-                      <span
-                        className="dock-dept-icon"
-                        style={{ background: `${dept.color}22`, color: dept.color }}
-                      >
-                        {isReview ? <Shield size={14} /> : <Briefcase size={14} />}
-                      </span>
-                      <span className="dock-dept-name">{dept.name}</span>
-                    </div>
-                    <div className="dock-dept-right">
-                      <span className="dock-dept-pct" style={{ color: dept.color }}>
-                        {deptPct}%
-                      </span>
-                      {isDeptCollapsed ? (
-                        <ChevronRight size={14} className="dock-chevron-muted" />
-                      ) : (
-                        <ChevronDown size={14} className="dock-chevron-muted" />
-                      )}
-                    </div>
-                  </button>
+                <>
+                  {activeDynamicSubs.length > 0 && (
+                    <div className="dock-subagents-section">
+                      <div className="dock-subagents-head">
+                        <span>动态 Sub-Agent · {activeDynamicSubs.length}</span>
+                      </div>
 
-                  {!isDeptCollapsed && (
-                    <div className="dock-dept-branch">
-                      {deptMembers.map((member) => {
-                        const info = getAgentLiveSummary(member);
-                        const isLead = dept.leadAgentId === member.id;
-                        const isExpanded = expandedAgents[member.id] ?? isLead;
-                        const memberTasks = tasks
-                          .filter(
-                            (t) =>
-                              t.assignedAgentId === member.id &&
-                              activeTrackIds.has(t.trackId) &&
-                              t.status !== 'cancelled'
-                          )
-                          .sort((a, b) => a.order - b.order);
+                      <div className="dock-dept-branch">
+                        {activeDynamicSubs.map((member) => {
+                          const dept = member.departmentId
+                            ? deptsById.get(member.departmentId)
+                            : undefined;
+                          const accent = dept?.color || member.avatarColor || '#10b981';
+                          const isReview = dept?.kind === 'review';
+                          const memberTasks = selectedScope.mTasks.filter(
+                            (t) => t.assignedAgentId === member.id
+                          );
+                          const hasRunningTask = memberTasks.some((t) => t.status === 'running');
+                          const isWorking = member.status === 'working' || hasRunningTask;
+                          const info = getAgentLiveSummary(member);
+                          const isExpanded = expandedAgents[member.id] ?? isWorking;
 
-                        return (
-                          <div key={member.id} className="dock-member-branch">
-                            <div className="dock-member-item">
-                              <button
-                                className="dock-member-row"
-                                onClick={() =>
-                                  setExpandedAgents((prev) => ({
-                                    ...prev,
-                                    [member.id]: !isExpanded,
-                                  }))
-                                }
-                                title={`${member.name} · ${member.title} · ${member.model}`}
+                          return (
+                            <div key={member.id} className="dock-member-branch">
+                              <div
+                                className={`dock-subagent-card ${
+                                  isWorking ? 'is-working-breathe' : ''
+                                }`}
                               >
-                                <div className="dock-member-left">
-                                  <span
-                                    className="dock-member-icon"
-                                    style={{ background: `${dept.color}20`, color: dept.color }}
-                                  >
-                                    {isReview ? <Shield size={11} /> : <User size={11} />}
-                                  </span>
-                                  <span className="dock-member-name">{member.name}</span>
-                                  <span className="dock-member-role">
-                                    {member.title.split('·')[0]?.trim()}
-                                  </span>
-                                </div>
-                                <div className="dock-member-right">
-                                  <span className="dock-member-pct">{info.pct}%</span>
-                                  {isExpanded ? (
-                                    <ChevronUp size={13} className="dock-chevron-muted" />
-                                  ) : (
-                                    <ChevronRight size={13} className="dock-chevron-muted" />
-                                  )}
-                                </div>
-                              </button>
-
-                              {!isExpanded ? (
-                                <div className="dock-member-bar-wrap">
-                                  <div className="dock-member-bar-track">
-                                    <div
-                                      className={`dock-member-bar-fill ${
-                                        isReview ? 'amber' : 'emerald'
-                                      }`}
-                                      style={{ width: `${info.pct}%` }}
-                                    />
+                                <button
+                                  className="dock-member-row"
+                                  onClick={() =>
+                                    setExpandedAgents((prev) => ({
+                                      ...prev,
+                                      [member.id]: !isExpanded,
+                                    }))
+                                  }
+                                  title={`${member.name} · ${member.title} · ${member.model}`}
+                                >
+                                  <div className="dock-member-left">
+                                    <span
+                                      className="dock-member-icon"
+                                      style={{ background: `${accent}22`, color: accent }}
+                                    >
+                                      {isReview ? <Shield size={11} /> : <User size={11} />}
+                                    </span>
+                                    <span className="dock-member-name">{member.name}</span>
+                                    {isWorking && <span className="dock-live-pulse-dot emerald" />}
+                                    <span className="dock-member-role">
+                                      {compactModelLabel(member.model)}
+                                    </span>
                                   </div>
-                                </div>
-                              ) : (
-                                <div className="dock-task-subtree">
-                                  {memberTasks.length === 0 ? (
-                                    <div className="dock-task-empty">暂无进行中子任务</div>
-                                  ) : (
-                                    memberTasks.map((task) => {
-                                      const statusLabel =
-                                        task.status === 'done'
-                                          ? '已完成'
-                                          : task.status === 'running'
-                                          ? '进行中'
-                                          : task.status === 'blocked'
-                                          ? '需拍板'
-                                          : '待执行';
+                                  <div className="dock-member-right">
+                                    <span className="dock-member-pct">{info.pct}%</span>
+                                    {isExpanded ? (
+                                      <ChevronUp size={13} className="dock-chevron-muted" />
+                                    ) : (
+                                      <ChevronRight size={13} className="dock-chevron-muted" />
+                                    )}
+                                  </div>
+                                </button>
 
-                                      return (
-                                        <button
-                                          key={task.id}
-                                          className={`dock-task-leaf is-${task.status}`}
-                                          onClick={() => {
-                                            setActiveBookmark({ kind: 'master' });
-                                            setDetailTab('plan');
-                                            onSelectTrack(task.trackId);
-                                            onChangeDockState('expanded');
-                                          }}
-                                          title={`${task.title} (${task.progress}%)`}
-                                        >
-                                          <span className="dock-task-left">
-                                            <span className={`dock-task-glyph is-${task.status}`}>
-                                              {task.status === 'done' ? (
-                                                <Check size={9} strokeWidth={3} />
-                                              ) : null}
+                                {!isExpanded ? (
+                                  <div className="dock-member-bar-wrap">
+                                    <div className="dock-member-bar-track">
+                                      <div
+                                        className={`dock-member-bar-fill ${
+                                          isReview ? 'amber' : 'emerald'
+                                        } ${isWorking ? 'is-working-breathe' : ''}`}
+                                        style={{ width: `${info.pct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="dock-task-subtree">
+                                    {memberTasks.length === 0 ? (
+                                      <div className="dock-task-empty">待命中</div>
+                                    ) : (
+                                      memberTasks.map((task) => {
+                                        const statusLabel =
+                                          task.status === 'done'
+                                            ? '已完成'
+                                            : task.status === 'running'
+                                            ? `${task.progress}%`
+                                            : task.status === 'blocked'
+                                            ? '需拍板'
+                                            : '待执行';
+
+                                        return (
+                                          <button
+                                            key={task.id}
+                                            className={`dock-task-leaf is-${task.status} ${
+                                              task.status === 'running' ? 'is-working-breathe' : ''
+                                            }`}
+                                            onClick={() => {
+                                              setActiveBookmark({ kind: 'master' });
+                                              setDetailTab('plan');
+                                              onSelectTrack(task.trackId);
+                                              onChangeDockState('expanded');
+                                            }}
+                                            title={`${task.title} (${task.progress}%)`}
+                                          >
+                                            <span className="dock-task-left">
+                                              <span className={`dock-task-glyph is-${task.status}`}>
+                                                {task.status === 'done' ? (
+                                                  <Check size={9} strokeWidth={3} />
+                                                ) : null}
+                                              </span>
+                                              <span className="dock-task-title">{task.title}</span>
                                             </span>
-                                            <span className="dock-task-title">{task.title}</span>
-                                          </span>
-                                          <span className={`dock-task-pill is-${task.status}`}>
-                                            {statusLabel}
-                                          </span>
-                                        </button>
-                                      );
-                                    })
-                                  )}
-                                </div>
-                              )}
+                                            <span className={`dock-task-pill is-${task.status}`}>
+                                              {statusLabel}
+                                            </span>
+                                          </button>
+                                        );
+                                      })
+                                    )}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
-                </div>
+
+                  {closedSubs.length > 0 && (
+                    <div className="dock-closed-subs-wrap">
+                      <button
+                        className="dock-closed-subs-toggle"
+                        onClick={() => setShowClosedSubs((v) => !v)}
+                      >
+                        <span>已关闭的 Sub-Agent（{closedSubs.length}）</span>
+                        {showClosedSubs ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                      </button>
+                      {showClosedSubs && (
+                        <div className="dock-closed-subs-list">
+                          {closedSubs.map((sub) => (
+                            <div key={sub.id} className="dock-closed-sub-row">
+                              <span>{sub.name}</span>
+                              <span style={{ color: 'var(--text-dim)', fontSize: 10 }}>
+                                已关闭 · 新任务调用后重现
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               );
-            })}
+            })()}
 
             <button
               className="dock-add-btn"
@@ -1343,21 +1532,21 @@ export function SideDockWidget({
 
           {/* Model Quota Footer */}
           {modelQuotas.length > 0 && (() => {
-            const visibleQuotas = showAllQuotas
-              ? modelQuotas
-              : modelQuotas.filter((q) =>
-                  ['Claude Opus 4.6', 'Claude Sonnet 4.6', 'Gemini 3 Pro'].includes(q.model)
-                );
-            const quotaList = visibleQuotas.length > 0 ? visibleQuotas : modelQuotas.slice(0, 3);
+            const quotaList = showAllQuotas ? modelQuotas : modelQuotas.slice(0, 3);
+            const hasLiveTelemetry = modelQuotas.some((q) => q.source?.endsWith('-live'));
 
             return (
               <div className="dock-quota-footer">
                 <div className="dock-quota-head">
-                  <span>模型额度</span>
+                  <span>{hasLiveTelemetry ? '模型额度 · 实测' : '模型额度'}</span>
                   <button
                     className="dock-quota-info-btn"
                     onClick={() => setShowAllQuotas((v) => !v)}
-                    title={showAllQuotas ? '收起全部模型' : '查看全部 5 个模型及过去 1 小时用量'}
+                    title={
+                      showAllQuotas
+                        ? '收起全部模型'
+                        : `查看全部 ${modelQuotas.length} 个模型及过去 1 小时用量`
+                    }
                   >
                     <Info size={13} />
                   </button>
@@ -1365,54 +1554,62 @@ export function SideDockWidget({
 
                 <div className="dock-quota-rows">
                   {quotaList.map((q) => {
-                    const tone = q.model.includes('Opus')
+                    const isCodex = /gpt|codex|^o[134]/i.test(q.model);
+                    const isGemini = /gemini/i.test(q.model);
+                    const isClaude = /claude|fable|opus|sonnet|haiku/i.test(q.model);
+                    const tone = isCodex
                       ? 'blue'
-                      : q.model.includes('Sonnet')
-                      ? 'purple'
-                      : q.model.includes('Gemini')
+                      : isGemini
                       ? 'green'
+                      : isClaude
+                      ? 'purple'
                       : 'amber';
-                    const displayLabel = showAllQuotas
-                      ? compactModelLabel(q.model)
-                      : q.model.includes('Opus')
-                      ? 'Claude Opus'
-                      : q.model.includes('Sonnet')
-                      ? 'Claude Sonnet'
-                      : q.model.includes('Gemini')
-                      ? 'Gemini 3 Pro'
-                      : shortModelName(q.model);
+                    const displayLabel = compactModelLabel(q.model);
+                    const hourK = Math.round((q.usageLastHourTokens || 0) / 1000);
+                    const hasProviderPct =
+                      typeof q.remainingPct === 'number' && Number.isFinite(q.remainingPct);
 
                     return (
                       <div
                         key={q.model}
                         className="dock-quota-item-wrap"
-                        title={`${q.model}: 剩余 ${q.remainingPct}% · 过去1h ${Math.round(
-                          (q.usageLastHourTokens || 0) / 1000
-                        )}K tok / ${q.usageLastHourCalls}次`}
+                        title={`${q.model} (${q.provider}): ${q.remainingLabel} · 过去1h ${hourK}K tok / ${q.usageLastHourCalls}次 · ${q.resetLabel}`}
                       >
-                        <div className="dock-quota-row">
+                        <div className={`dock-quota-row ${hasProviderPct ? '' : 'is-usage-only'}`}>
                           <span className="dock-quota-name">
-                            {q.model.includes('Gemini') ? (
-                              <Sparkles size={12} className="q-ico green" />
-                            ) : q.model.includes('Opus') ? (
+                            {isCodex ? (
                               <Cpu size={12} className="q-ico blue" />
-                            ) : (
+                            ) : isGemini ? (
+                              <Sparkles size={12} className="q-ico green" />
+                            ) : isClaude ? (
                               <Sparkles size={12} className="q-ico purple" />
+                            ) : (
+                              <Sparkles size={12} className="q-ico amber" />
                             )}
                             <span>{displayLabel}</span>
                           </span>
-                          <div className="dock-quota-bar-track">
-                            <div
-                              className={`dock-quota-bar-fill ${tone}`}
-                              style={{ width: `${q.remainingPct}%` }}
-                            />
-                          </div>
-                          <span className="dock-quota-pct">{q.remainingPct}%</span>
+                          {hasProviderPct ? (
+                            <>
+                              <div className="dock-quota-bar-track">
+                                <div
+                                  className={`dock-quota-bar-fill ${tone}`}
+                                  style={{ width: `${q.remainingPct}%` }}
+                                />
+                              </div>
+                              <span className="dock-quota-pct">{q.remainingPct}%</span>
+                            </>
+                          ) : (
+                            <span
+                              className="dock-quota-usage-pill"
+                              title="供应商未在本地返回剩余百分比，仅显示实测 Token 用量"
+                            >
+                              {q.remainingLabel}
+                            </span>
+                          )}
                         </div>
                         {showAllQuotas && (
                           <div className="dock-quota-1h">
-                            1h {Math.round((q.usageLastHourTokens || 0) / 1000)}K tok ·{' '}
-                            {q.usageLastHourCalls}次 · {q.resetLabel}
+                            {q.remainingLabel} · 1h {hourK}K tok · {q.usageLastHourCalls}次 · {q.resetLabel}
                           </div>
                         )}
                       </div>

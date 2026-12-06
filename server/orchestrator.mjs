@@ -17,7 +17,52 @@ function pickAgentForTier(state, preferredTier) {
   return match || state.agents[0];
 }
 
-async function generatePlanViaLLM(llmConfig, prompt, agents) {
+export function captureProviderRateLimitHeaders(store, modelName, headers) {
+  if (!store || !modelName || !headers) return false;
+  const getH = (name) => (typeof headers.get === 'function' ? headers.get(name) : headers[name]);
+  const remRaw =
+    getH('anthropic-ratelimit-tokens-remaining') ?? getH('x-ratelimit-remaining-tokens');
+  const limitRaw =
+    getH('anthropic-ratelimit-tokens-limit') ?? getH('x-ratelimit-limit-tokens');
+  const resetRaw =
+    getH('anthropic-ratelimit-tokens-reset') ?? getH('x-ratelimit-reset-tokens');
+
+  const rem = Number(remRaw);
+  const limit = Number(limitRaw);
+  if (!Number.isFinite(rem) || !Number.isFinite(limit) || limit <= 0) return false;
+
+  const remainingPct = Math.max(0, Math.min(100, Math.round((rem / limit) * 100)));
+  const state = store.getState();
+  state.modelQuotas = state.modelQuotas || [];
+  const nextEntry = {
+    model: modelName,
+    provider: 'API 供应商实返',
+    quotaKind: 'provider',
+    remainingPct,
+    remainingLabel: `${Math.round(rem / 1000)}K / ${Math.round(limit / 1000)}K tok`,
+    resetLabel: resetRaw ? String(resetRaw) : '按供应商窗口重置',
+    usageLastHourTokens: 0,
+    usageLastHourCalls: 0,
+    hourlyBuckets: [0, 0, 0, 0, 0, 0],
+    source: 'provider-header',
+  };
+
+  const idx = state.modelQuotas.findIndex((q) => q.model === modelName);
+  if (idx >= 0) {
+    state.modelQuotas[idx] = {
+      ...state.modelQuotas[idx],
+      ...nextEntry,
+      usageLastHourTokens: state.modelQuotas[idx].usageLastHourTokens || 0,
+      usageLastHourCalls: state.modelQuotas[idx].usageLastHourCalls || 0,
+      hourlyBuckets: state.modelQuotas[idx].hourlyBuckets || nextEntry.hourlyBuckets,
+    };
+  } else {
+    state.modelQuotas.unshift(nextEntry);
+  }
+  return true;
+}
+
+async function generatePlanViaLLM(llmConfig, prompt, agents, store) {
   const endpoint = `${llmConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const subList = agents
     .filter((a) => a.role === 'sub')
@@ -37,6 +82,7 @@ async function generatePlanViaLLM(llmConfig, prompt, agents) {
   ]
 }`;
 
+  const modelName = llmConfig.models?.flagship || 'gpt-4o';
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -44,7 +90,7 @@ async function generatePlanViaLLM(llmConfig, prompt, agents) {
       Authorization: `Bearer ${llmConfig.apiKey}`,
     },
     body: JSON.stringify({
-      model: llmConfig.models?.flagship || 'gpt-4o',
+      model: modelName,
       temperature: 0.3,
       messages: [
         { role: 'system', content: systemPrompt },
@@ -56,6 +102,7 @@ async function generatePlanViaLLM(llmConfig, prompt, agents) {
   if (!res.ok) {
     throw new Error(`LLM HTTP ${res.status}`);
   }
+  captureProviderRateLimitHeaders(store, modelName, res.headers);
   const data = await res.json();
   const content = data?.choices?.[0]?.message?.content?.trim() || '';
   const cleaned = content.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
@@ -129,7 +176,7 @@ export async function createFeaturePlan(store, { prompt, milestoneId, autoSpawnS
   let usedLLM = false;
   if (state.llmConfig?.enabled && state.llmConfig?.apiKey) {
     try {
-      planData = await generatePlanViaLLM(state.llmConfig, cleanPrompt, state.agents);
+      planData = await generatePlanViaLLM(state.llmConfig, cleanPrompt, state.agents, store);
       usedLLM = true;
     } catch {
       planData = buildLocalFeaturePlan(cleanPrompt);
@@ -1008,6 +1055,10 @@ export function reportTaskProgress(store, taskId, payload = {}) {
 
   const targetAgentId = payload.agentId || task.assignedAgentId;
   const agent = state.agents.find((a) => a.id === targetAgentId);
+  if (agent?.role === 'sub') {
+    agent.lifecycle = 'active';
+    agent.lastActiveTrackId = task.trackId;
+  }
   if (agent?.model && (tokensUsed > 0 || nextProgress > prevProgress)) {
     const addedTokens = tokensUsed > 0 ? Math.round(tokensUsed) : 15000;
     const deltaPct = Math.max(1, Math.round(addedTokens / 15000));
@@ -1033,7 +1084,7 @@ export function reportTaskProgress(store, taskId, payload = {}) {
         };
         store.pushNotification({
           kind: 'review_ready',
-          title: 'Atlas 汇报：' + track.code + ' 已完成待验收',
+          title: `${master?.name || '主控'} 汇报：${track.code} 已完成待验收`,
           message: track.title,
           trackId: track.id,
         });
@@ -1091,9 +1142,11 @@ export function postMasterReport(store, payload = {}) {
   });
 
   if (payload.pushToast) {
+    const master = store.getState().agents?.find((a) => a.role === 'master') || store.getState().agents?.[0];
+    const masterLabel = master?.name || '主控';
     store.pushNotification({
       kind: kind === 'decision' ? 'needs_input' : 'info',
-      title: kind === 'decision' ? 'Atlas 请求决策' : 'Atlas 进度汇报',
+      title: kind === 'decision' ? `${masterLabel} 请求决策` : `${masterLabel} 进度汇报`,
       message: content.slice(0, 120),
       trackId: payload.relatedTrackId || undefined,
     });
@@ -1207,28 +1260,235 @@ export function exportWorkspaceMarkdown(state) {
   return lines.join('\n');
 }
 
-function resolveAssigneeForStep(state, step, idx) {
-  const subs = (state.agents || []).filter((a) => a.role === 'sub');
+const MASTER_COLORS = ['#3b82f6', '#8b5cf6', '#10b981', '#f59e0b'];
+
+function makeMasterId(name) {
+  const slug = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  return slug ? `agent-master-${slug}` : uid('agent-master');
+}
+
+function inferModelForClient(name, modelQuotas = []) {
+  const lower = String(name || '').toLowerCase();
+  if (/claude|fable|opus|sonnet|haiku/.test(lower)) {
+    const match = modelQuotas.find((q) => /claude|fable|opus|sonnet/i.test(q.model));
+    if (match) return match.model;
+  }
+  if (/codex|gpt|openai/.test(lower)) {
+    const match = modelQuotas.find((q) => /gpt|codex/i.test(q.model));
+    if (match) return match.model;
+  }
+  return modelQuotas[0]?.model || 'unknown';
+}
+
+function buildRealOrgForPlan(payload, modelQuotas) {
+  const masterName =
+    (typeof payload.master?.name === 'string' && payload.master.name.trim()) ||
+    (typeof payload.sourceClient === 'string' && payload.sourceClient.trim()) ||
+    '主控 Agent';
+  const masterTitle =
+    (typeof payload.master?.title === 'string' && payload.master.title.trim()) ||
+    '主控 · 规划与调度';
+  const masterModel =
+    (typeof payload.master?.model === 'string' && payload.master.model.trim()) ||
+    inferModelForClient(masterName, modelQuotas);
+
+  const masterAgent = {
+    id: makeMasterId(masterName),
+    name: masterName,
+    role: 'master',
+    title: masterTitle,
+    model: masterModel,
+    tier: 'flagship',
+    status: 'planning',
+    avatarColor: MASTER_COLORS[0],
+    createdAt: nowIso(),
+  };
+
+  const agents = [masterAgent];
+  const departments = [];
+  const commChannels = [];
+
+  if (Array.isArray(payload.org) && payload.org.length > 0) {
+    payload.org.forEach((deptSpec, dIdx) => {
+      const deptName = typeof deptSpec?.dept === 'string' ? deptSpec.dept.trim() : '';
+      if (!deptName) return;
+      const kind =
+        deptSpec.kind === 'review' || deptSpec.kind === 'execution' || deptSpec.kind === 'custom'
+          ? deptSpec.kind
+          : /审|review|qa|质检/i.test(deptName)
+          ? 'review'
+          : 'execution';
+      const color =
+        (typeof deptSpec.color === 'string' && deptSpec.color.trim()) ||
+        (kind === 'review' ? '#f59e0b' : kind === 'execution' ? '#10b981' : '#3b82f6');
+      const deptId = uid('dept');
+      let leadAgentId;
+
+      const specAgents = Array.isArray(deptSpec.agents) ? deptSpec.agents : [];
+      specAgents.forEach((agSpec, aIdx) => {
+        const agName = typeof agSpec?.name === 'string' ? agSpec.name.trim() : '';
+        if (!agName) return;
+        const agId = uid('agent');
+        if (aIdx === 0) leadAgentId = agId;
+        agents.push({
+          id: agId,
+          name: agName,
+          role: 'sub',
+          title:
+            (typeof agSpec.title === 'string' && agSpec.title.trim()) ||
+            (kind === 'review' ? '协作成员 · 复审' : '协作成员 · 执行'),
+          model:
+            (typeof agSpec.model === 'string' && agSpec.model.trim()) ||
+            inferModelForClient(agName, modelQuotas),
+          tier: kind === 'review' ? 'fast' : 'balanced',
+          status: 'idle',
+          avatarColor: color,
+          departmentId: deptId,
+          ownerMasterId: masterAgent.id,
+          lifecycle: 'active',
+          reportsToAgentId: aIdx === 0 ? masterAgent.id : leadAgentId,
+          createdAt: nowIso(),
+        });
+      });
+
+      departments.push({
+        id: deptId,
+        name: deptName,
+        kind,
+        color,
+        leadAgentId,
+        description: `${deptName}（由 ${masterName} 实时调度）`,
+      });
+      commChannels.push({
+        id: uid('ch'),
+        fromId: masterAgent.id,
+        toId: deptId,
+        direction: 'two_way',
+        rule: '计划调度与结果回传',
+        enabled: true,
+      });
+      if (dIdx > 0 && departments[0]?.kind === 'execution' && kind === 'review') {
+        commChannels.push({
+          id: uid('ch'),
+          fromId: departments[0].id,
+          toId: deptId,
+          direction: 'one_way',
+          rule: '执行产出移交复审',
+          enabled: true,
+        });
+      }
+    });
+
+    return { masterAgent, agents, departments, commChannels };
+  }
+
+  // Derive real departments/sub-agents purely from steps[].agent
+  const subMap = new Map();
+  const deptMap = new Map();
+  const masterLower = masterName.toLowerCase();
+
+  for (const step of payload.steps || []) {
+    const rawAgent = typeof step?.agent === 'string' ? step.agent.trim() : '';
+    if (!rawAgent) continue;
+    const agLower = rawAgent.toLowerCase();
+    if (agLower === masterLower || agLower === 'master' || agLower === '主控') continue;
+    if (subMap.has(agLower)) continue;
+
+    const rawDept = typeof step?.dept === 'string' ? step.dept.trim() : '';
+    let deptName = '协作执行';
+    let kind = 'execution';
+    let color = '#10b981';
+
+    if (rawDept === 'review') {
+      deptName = '复审验收';
+      kind = 'review';
+      color = '#f59e0b';
+    } else if (rawDept === 'execution') {
+      deptName = '执行协作';
+      kind = 'execution';
+      color = '#10b981';
+    } else if (rawDept) {
+      deptName = rawDept;
+      kind = /审|review|qa/i.test(rawDept) ? 'review' : 'custom';
+      color = kind === 'review' ? '#f59e0b' : '#3b82f6';
+    }
+
+    if (!deptMap.has(deptName)) {
+      const deptId = uid('dept');
+      deptMap.set(deptName, {
+        id: deptId,
+        name: deptName,
+        kind,
+        color,
+        leadAgentId: undefined,
+        description: `${deptName}（由 ${masterName} 实时调度）`,
+      });
+    }
+    const dept = deptMap.get(deptName);
+    const agId = uid('agent');
+    if (!dept.leadAgentId) dept.leadAgentId = agId;
+
+    const agObj = {
+      id: agId,
+      name: rawAgent,
+      role: 'sub',
+      title: kind === 'review' ? '协作成员 · 复审' : '协作成员 · 执行',
+      model: inferModelForClient(rawAgent, modelQuotas),
+      tier: kind === 'review' ? 'fast' : 'balanced',
+      status: 'idle',
+      avatarColor: color,
+      departmentId: dept.id,
+      ownerMasterId: masterAgent.id,
+      lifecycle: 'active',
+      reportsToAgentId: masterAgent.id,
+      createdAt: nowIso(),
+    };
+    subMap.set(agLower, agObj);
+    agents.push(agObj);
+  }
+
+  for (const dept of deptMap.values()) {
+    departments.push(dept);
+    commChannels.push({
+      id: uid('ch'),
+      fromId: masterAgent.id,
+      toId: dept.id,
+      direction: 'two_way',
+      rule: '计划调度与结果回传',
+      enabled: true,
+    });
+  }
+
+  return { masterAgent, agents, departments, commChannels };
+}
+
+function resolveAssigneeForStep(state, step, preferredMasterId) {
+  const master =
+    (preferredMasterId && (state.agents || []).find((a) => a.id === preferredMasterId)) ||
+    (state.agents || []).find((a) => a.role === 'master') ||
+    state.agents?.[0];
   if (step.assignedAgentId) {
     const byId = (state.agents || []).find((a) => a.id === step.assignedAgentId);
     if (byId) return byId.id;
   }
   if (step.agent && typeof step.agent === 'string') {
     const q = step.agent.trim().toLowerCase();
+    const scopedMatch = (state.agents || []).find(
+      (a) =>
+        (a.name.toLowerCase() === q || a.id.toLowerCase() === q) &&
+        (!preferredMasterId || a.id === preferredMasterId || a.ownerMasterId === preferredMasterId || a.reportsToAgentId === preferredMasterId)
+    );
+    if (scopedMatch) return scopedMatch.id;
     const byName = (state.agents || []).find(
       (a) => a.name.toLowerCase() === q || a.id.toLowerCase() === q
     );
     if (byName) return byName.id;
   }
-  const targetDeptId = step.dept === 'review' ? 'dept-review' : 'dept-exec';
-  const deptMembers = subs.filter((a) => a.departmentId === targetDeptId);
-  if (deptMembers.length > 0) {
-    return deptMembers[idx % deptMembers.length].id;
-  }
-  if (subs.length > 0) {
-    return subs[idx % subs.length].id;
-  }
-  return state.agents?.[0]?.id || 'agent-atlas';
+  return master?.id || 'agent-master';
 }
 
 function recomputeTrackStatusFromTasks(state, track) {
@@ -1271,14 +1531,21 @@ export function quickStartPlan(store, payload = {}) {
       ? planTitle
       : prev.projectName || planTitle;
 
-  const agents = prev.agents?.length ? prev.agents : seed.agents;
-  const departments = prev.departments?.length ? prev.departments : seed.departments;
-  const commChannels = prev.commChannels?.length ? prev.commChannels : seed.commChannels;
   const modelQuotas = prev.modelQuotas?.length ? prev.modelQuotas : seed.modelQuotas;
   const llmConfig = prev.llmConfig || seed.llmConfig;
-  const master = agents.find((a) => a.role === 'master') || agents[0];
+
+  let agents;
+  let departments;
+  let commChannels;
+  let master;
 
   if (replace) {
+    const realOrg = buildRealOrgForPlan(payload, modelQuotas);
+    master = realOrg.masterAgent;
+    agents = realOrg.agents;
+    departments = realOrg.departments;
+    commChannels = realOrg.commChannels;
+
     store.state = {
       projectName,
       simulationRunning: false,
@@ -1296,6 +1563,164 @@ export function quickStartPlan(store, payload = {}) {
       notifications: [],
     };
   } else {
+    store.state.agents = prev.agents?.length ? prev.agents : [];
+    store.state.departments = prev.departments || [];
+    store.state.commChannels = prev.commChannels || [];
+
+    const incomingMasterName =
+      (typeof payload.master?.name === 'string' && payload.master.name.trim()) ||
+      (typeof payload.sourceClient === 'string' && payload.sourceClient.trim()) ||
+      store.state.agents.find((a) => a.role === 'master')?.name ||
+      '主控 Agent';
+    const incomingMasterModel =
+      (typeof payload.master?.model === 'string' && payload.master.model.trim()) ||
+      inferModelForClient(incomingMasterName, modelQuotas);
+
+    master = store.state.agents.find(
+      (a) => a.role === 'master' && a.name.toLowerCase() === incomingMasterName.toLowerCase()
+    );
+
+    if (!master) {
+      const masterCount = store.state.agents.filter((a) => a.role === 'master').length;
+      const baseId = makeMasterId(incomingMasterName);
+      const uniqueId = store.state.agents.some((a) => a.id === baseId) ? uid('agent-master') : baseId;
+      master = {
+        id: uniqueId,
+        name: incomingMasterName,
+        role: 'master',
+        title:
+          (typeof payload.master?.title === 'string' && payload.master.title.trim()) ||
+          '主控 · 规划与调度',
+        model: incomingMasterModel,
+        tier: 'flagship',
+        status: 'planning',
+        avatarColor: MASTER_COLORS[masterCount % MASTER_COLORS.length],
+        createdAt: nowIso(),
+      };
+      store.state.agents.push(master);
+    } else if (typeof payload.master?.model === 'string' && payload.master.model.trim()) {
+      master.model = payload.master.model.trim();
+    }
+
+    // Collect sub-agents requested for this task segment
+    const requestedSubNames = new Set();
+    if (Array.isArray(payload.org)) {
+      for (const d of payload.org) {
+        for (const a of d?.agents || []) {
+          if (typeof a?.name === 'string' && a.name.trim()) {
+            requestedSubNames.add(a.name.trim().toLowerCase());
+          }
+        }
+      }
+    }
+    for (const s of payload.steps || []) {
+      if (typeof s?.agent === 'string' && s.agent.trim()) {
+        const nm = s.agent.trim().toLowerCase();
+        if (nm !== master.name.toLowerCase() && nm !== 'master' && nm !== '主控') {
+          requestedSubNames.add(nm);
+        }
+      }
+    }
+
+    // Close idle sub-agents owned by this Master that are NOT used in the new task segment
+    const runningTaskAgentIds = new Set(
+      (store.state.tasks || []).filter((t) => t.status === 'running').map((t) => t.assignedAgentId)
+    );
+    for (const ag of store.state.agents) {
+      if (
+        ag.role === 'sub' &&
+        (ag.ownerMasterId === master.id || ag.reportsToAgentId === master.id) &&
+        !runningTaskAgentIds.has(ag.id) &&
+        !requestedSubNames.has(ag.name.toLowerCase())
+      ) {
+        ag.lifecycle = 'closed';
+      }
+    }
+
+    // Reopen or create sub-agents needed for this task segment
+    const ensureSubForMaster = (name, deptHint, titleHint, modelHint) => {
+      const existing = store.state.agents.find(
+        (a) =>
+          a.role === 'sub' &&
+          a.name.toLowerCase() === name.toLowerCase() &&
+          (a.ownerMasterId === master.id || a.reportsToAgentId === master.id)
+      );
+      if (existing) {
+        existing.lifecycle = 'active';
+        return existing;
+      }
+      const isRev = deptHint === 'review' || /审|review|qa/i.test(deptHint || '');
+      const deptName =
+        deptHint === 'review'
+          ? '复审验收'
+          : deptHint === 'execution'
+          ? '执行协作'
+          : deptHint || '协作执行';
+      let dept = store.state.departments.find((d) => d.name === deptName);
+      if (!dept) {
+        const color = isRev ? '#f59e0b' : '#10b981';
+        dept = {
+          id: uid('dept'),
+          name: deptName,
+          kind: isRev ? 'review' : 'execution',
+          color,
+          description: `${deptName}（由 ${master.name} 实时调度）`,
+        };
+        store.state.departments.push(dept);
+        store.state.commChannels.push({
+          id: uid('ch'),
+          fromId: master.id,
+          toId: dept.id,
+          direction: 'two_way',
+          rule: '计划调度与结果回传',
+          enabled: true,
+        });
+      }
+      const ag = {
+        id: uid('agent'),
+        name,
+        role: 'sub',
+        title: titleHint || (isRev ? '协作成员 · 复审' : '协作成员 · 执行'),
+        model: modelHint || inferModelForClient(name, modelQuotas),
+        tier: isRev ? 'fast' : 'balanced',
+        status: 'idle',
+        avatarColor: dept.color,
+        departmentId: dept.id,
+        ownerMasterId: master.id,
+        lifecycle: 'active',
+        reportsToAgentId: master.id,
+        createdAt: nowIso(),
+      };
+      if (!dept.leadAgentId) dept.leadAgentId = ag.id;
+      store.state.agents.push(ag);
+      return ag;
+    };
+
+    if (Array.isArray(payload.org)) {
+      for (const d of payload.org) {
+        for (const a of d?.agents || []) {
+          if (typeof a?.name === 'string' && a.name.trim()) {
+            ensureSubForMaster(a.name.trim(), d.dept || d.kind, a.title, a.model);
+          }
+        }
+      }
+    }
+    for (const s of payload.steps || []) {
+      if (typeof s?.agent === 'string' && s.agent.trim()) {
+        const nm = s.agent.trim();
+        if (
+          nm.toLowerCase() !== master.name.toLowerCase() &&
+          nm.toLowerCase() !== 'master' &&
+          nm.toLowerCase() !== '主控'
+        ) {
+          ensureSubForMaster(nm, s.dept);
+        }
+      }
+    }
+
+    agents = store.state.agents;
+    departments = store.state.departments;
+    commChannels = store.state.commChannels;
     store.state.projectName = projectName;
     store.state.simulationRunning = false;
   }
@@ -1354,7 +1779,7 @@ export function quickStartPlan(store, payload = {}) {
       {
         id: uid('log'),
         timestamp: nowIso(),
-        author: payload.sourceClient ? `${payload.sourceClient} (MCP)` : 'Atlas',
+        author: payload.sourceClient ? `${payload.sourceClient} (MCP)` : master?.name || '主控',
         message: `创建计划「${planTitle}」，共 ${payload.steps.length} 个子任务`,
       },
     ],
@@ -1385,7 +1810,7 @@ export function quickStartPlan(store, payload = {}) {
       trackId,
       title: step.title.trim(),
       detail: typeof step.detail === 'string' ? step.detail.trim() : step.title.trim(),
-      assignedAgentId: resolveAssigneeForStep(state, step, idx),
+      assignedAgentId: resolveAssigneeForStep(state, step, master?.id),
       status,
       progress: rawProgress,
       order: idx + 1,
@@ -1397,6 +1822,16 @@ export function quickStartPlan(store, payload = {}) {
   });
 
   recomputeTrackStatusFromTasks(state, track);
+
+  for (const ag of state.agents || []) {
+    if (
+      ag.role === 'sub' &&
+      ag.ownerMasterId === master?.id &&
+      ag.lifecycle !== 'closed'
+    ) {
+      ag.lastActiveTrackId = trackId;
+    }
+  }
 
   const sourceTag = payload.sourceClient ? `[${payload.sourceClient}] ` : '';
   store.pushMasterMessage({
@@ -1449,7 +1884,7 @@ export function addTaskToTrack(store, trackId, payload = {}) {
     trackId,
     title,
     detail: typeof payload.detail === 'string' && payload.detail.trim() ? payload.detail.trim() : title,
-    assignedAgentId: resolveAssigneeForStep(state, payload, existing.length),
+    assignedAgentId: resolveAssigneeForStep(state, payload),
     status,
     progress,
     order: maxOrder + 1,
@@ -1461,7 +1896,144 @@ export function addTaskToTrack(store, trackId, payload = {}) {
   if (track.status !== 'superseded') {
     recomputeTrackStatusFromTasks(state, track);
   }
+  const assignedSub = state.agents.find((a) => a.id === task.assignedAgentId && a.role === 'sub');
+  if (assignedSub) {
+    assignedSub.lifecycle = 'active';
+    assignedSub.lastActiveTrackId = trackId;
+  }
   store.syncAgentStatuses();
   store.broadcastState();
   return { task, track };
+}
+
+export function clearWorkspace(store) {
+  const prev = store.getState();
+  const master = (prev.agents || []).find((a) => a.role === 'master');
+  const cleanMaster = master
+    ? { ...master, status: 'idle', currentTaskId: undefined, currentTrackId: undefined }
+    : {
+        id: 'agent-master',
+        name: '主控 Agent',
+        role: 'master',
+        title: '主控 · 规划与调度',
+        model: prev.modelQuotas?.[0]?.model || 'unknown',
+        tier: 'flagship',
+        status: 'idle',
+        avatarColor: '#3b82f6',
+        createdAt: nowIso(),
+      };
+
+  store.state = {
+    projectName: '等待主控同步当前计划',
+    simulationRunning: false,
+    llmConfig: prev.llmConfig,
+    modelQuotas: prev.modelQuotas || [],
+    agents: [cleanMaster],
+    departments: [],
+    commChannels: [],
+    milestones: [],
+    epics: [],
+    tracks: [],
+    tasks: [],
+    revisions: [],
+    masterMessages: [],
+    notifications: [],
+  };
+  store.broadcastState();
+  return store.getState();
+}
+
+export function updateSubAgentLifecycle(store, payload = {}) {
+  const state = store.getState();
+  const track = payload.trackId
+    ? (state.tracks || []).find((t) => t.id === payload.trackId)
+    : null;
+  const master =
+    (payload.masterId && (state.agents || []).find((a) => a.id === payload.masterId)) ||
+    (track?.ownerAgentId && (state.agents || []).find((a) => a.id === track.ownerAgentId)) ||
+    (state.agents || []).find((a) => a.role === 'master') ||
+    state.agents?.[0];
+
+  if (payload.addAgent?.name) {
+    const nm = String(payload.addAgent.name).trim();
+    if (nm) {
+      const existing = (state.agents || []).find(
+        (a) =>
+          a.role === 'sub' &&
+          a.name.toLowerCase() === nm.toLowerCase() &&
+          (!master || a.ownerMasterId === master.id || a.reportsToAgentId === master.id)
+      );
+      if (existing) {
+        existing.lifecycle = 'active';
+        if (payload.trackId) existing.lastActiveTrackId = payload.trackId;
+      } else {
+        const deptHint = payload.addAgent.dept || 'execution';
+        const isRev = deptHint === 'review' || /审|review|qa/i.test(deptHint);
+        const deptName =
+          deptHint === 'review'
+            ? '复审验收'
+            : deptHint === 'execution'
+            ? '执行协作'
+            : deptHint;
+        let dept = (state.departments || []).find((d) => d.name === deptName);
+        if (!dept) {
+          dept = {
+            id: uid('dept'),
+            name: deptName,
+            kind: isRev ? 'review' : 'execution',
+            color: isRev ? '#f59e0b' : '#10b981',
+            description: `${deptName}（由 ${master?.name || '主控'} 实时调度）`,
+          };
+          state.departments.push(dept);
+        }
+        state.agents.push({
+          id: uid('agent'),
+          name: nm,
+          role: 'sub',
+          title: payload.addAgent.title || (isRev ? '协作成员 · 复审' : '协作成员 · 执行'),
+          model: payload.addAgent.model || inferModelForClient(nm, state.modelQuotas),
+          tier: isRev ? 'fast' : 'balanced',
+          status: 'idle',
+          avatarColor: dept.color,
+          departmentId: dept.id,
+          ownerMasterId: master?.id,
+          lifecycle: 'active',
+          lastActiveTrackId: payload.trackId,
+          reportsToAgentId: master?.id,
+          createdAt: nowIso(),
+        });
+      }
+    }
+  }
+
+  const closeSet = new Set(
+    (Array.isArray(payload.closeAgents) ? payload.closeAgents : []).map((s) =>
+      String(s).trim().toLowerCase()
+    )
+  );
+  const reopenSet = new Set(
+    (Array.isArray(payload.reopenAgents) ? payload.reopenAgents : []).map((s) =>
+      String(s).trim().toLowerCase()
+    )
+  );
+
+  for (const ag of state.agents || []) {
+    if (ag.role !== 'sub') continue;
+    const idLow = ag.id.toLowerCase();
+    const nameLow = ag.name.toLowerCase();
+    if (closeSet.has(idLow) || closeSet.has(nameLow)) {
+      ag.lifecycle = 'closed';
+      ag.status = 'idle';
+      ag.currentTaskId = undefined;
+      ag.currentTrackId = undefined;
+    }
+    if (reopenSet.has(idLow) || reopenSet.has(nameLow)) {
+      ag.lifecycle = 'active';
+      if (payload.trackId) ag.lastActiveTrackId = payload.trackId;
+    }
+  }
+
+  store.syncAgentStatuses();
+  store.broadcastState();
+  return { ok: true, agents: state.agents };
 }

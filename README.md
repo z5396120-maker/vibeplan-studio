@@ -1,19 +1,29 @@
 # VibePlan Studio 1.0
 
-**VibePlan Studio** 是一个面向多 AI Agent 协作开发的 **暗夜毛玻璃（Midnight Dark-Glass）工程指挥台**，集成了常驻侧边悬浮小窗、团队组织架构图与版本化路线图谱。
+**VibePlan Studio** 是一个面向多 AI Agent 协作开发的 **暗夜毛玻璃（Midnight Dark-Glass）工程指挥台**。将 Claude Code、Codex App、Gemini CLI 以及本地 Ollama / 自研 Agent 的真实计划、进度树、供应商实测额度与三方通信总线收拢在极简贴边悬浮窗中。
+
+<p align="center">
+  <img src="docs/screenshots/sidebar-preview.png" alt="VibePlan Studio Floating Sidebar" width="380" />
+</p>
 
 ## 核心特性
 
-- **极简侧边悬浮书签（SideDock Widget）**：低占用贴边展示主控 Agent 对话入口、部门与从属进度树、以及多模型配额与近期 Token 用量。
-- **团队组织架构图（Org Chart）**：可视化呈现 Master 主控、部门分组、汇报关系与跨部门通讯通道（单向/双向约束）。
-- **版本化路线图谱（Roadmap Graph）**：按 Epic 与 Track 追踪开发计划与子任务状态，支持分支 Fork/作废/恢复与一键导出 Markdown。
-- **实时外部 Agent 进度上报**：提供内置 CLI 与 REST API，外部编码 Agent（如 Claude Code、Gemini CLI、Codex 等）可实时回传任务状态与 Token 消耗。
+- **多主控并行贴边悬浮窗**：收起态按主控 Agent 显示标签；点开自动下拉当前计划与步骤；多个主控并行时顶部一键切换各自的任务与 Sub-Agent。
+- **工作中动态呼吸闪烁**：正在执行的任务、主控与 Sub-Agent 呈现呼吸光晕与脉动指示点；新任务段未调用或已关闭的 Sub-Agent 自动折叠隐藏。
+- **真实主控驱动架构**：完全由主控 Agent 的实际调用动态生成组织与分工，无占位假角色；支持单主控直属执行与 Sub-Agent 生命周期管理。
+- **供应商实测额度（零虚构）**：直接读取本地会话日志——OpenAI Codex 展示官方 `rate_limits` 实返剩余百分比，Anthropic / Gemini 本地会话展示实测 5h/1h Token 用量，内置 API 请求自动解析 `anthropic-ratelimit-*` / `x-ratelimit-*` 响应头。
+- **跨端通信总线（`vibeplan_bus`）**：支持 Claude、Codex、Gemini 与任意本地 Agent 定向发信、收件箱轮询、全员广播及可选 CLI / HTTP 自动唤醒。
+- **原生 macOS 透明悬浮窗**：基于 Swift（`AppKit` + `WKWebView` + `NSStatusItem`）构建，零 Electron，支持空白区鼠标穿透与丝滑侧滑过渡。
+
+---
 
 ## 快速开始
 
 ### 1. 安装依赖、构建并启动服务
 
 ```bash
+git clone https://github.com/z5396120-maker/vibeplan-studio.git
+cd vibeplan-studio
 npm install
 npm run build
 npm start
@@ -21,57 +31,70 @@ npm start
 
 服务默认运行在 `http://127.0.0.1:3456/`。
 
-### 2. 编译为原生 macOS 桌面应用（`VibePlan Studio.app`）
+### 2. 编译为原生 macOS 桌面应用（可选）
 
 ```bash
 npm run build:app
 open "dist-app/VibePlan Studio.app"
 ```
 
-构建为原生 Swift (`AppKit` + `WKWebView` + `NSStatusItem`) 透明贴边置顶悬浮窗与独立工作台，支持空白区域鼠标穿透与菜单栏快捷切换；若仅需用浏览器 `--app` 模式打开，也可运行 `npm run desktop`。
+---
 
-## 外部 AI Agent 实时进度上报
+## 多端 Agent 配置指南
 
-VibePlan Studio 提供轻量 CLI (`bin/vibeplan-cli.mjs`) 与 HTTP API，方便任意外部 Agent 实时同步执行进度：
-
-### 使用 CLI 上报
-
-```bash
-# 上报任务进度与输出摘要
-node bin/vibeplan-cli.mjs report-task <taskId> --status running --progress 50 --summary "正在实现核心模块"
-
-# 上报完成与 Token 消耗
-node bin/vibeplan-cli.mjs report-task <taskId> --status done --progress 100 --summary "已完成并验证通过" --tokens 16000
-```
-
-### HTTP API 接口
-
-- `POST /api/workspace/init` — 初始化或重置当前工程的组织架构、Track 与 Task 列表
-- `POST /api/tasks/:id/progress` — 上报指定子任务的 `status`、`progress`、`outputSummary` 与 `tokens`
-- `POST /api/master/report` — 以主控 Agent 身份发送全局播报或决策请求
-- `POST /api/plans/quick-start` — 一键发布包含多步骤的工程计划并生成 Track / Task
-- `POST /api/tracks/:id/tasks` — 动态向指定条线追加子任务
-- `GET /api/export?format=md` — 导出当前工程路线图为 Markdown 文档（也可在顶栏点击 **导出 MD** 一键下载）
-
-## 接入 Claude Code 与 Codex App（MCP）
-
-一行命令即可将 `vibeplan` 标准 stdio MCP 服务自动注册到本机 **Claude Code** 与 **Codex App**（`~/.codex/config.toml`）：
+### 方式一：Claude Code / Codex App / Gemini (Antigravity) 一键接入
 
 ```bash
 npm run install:mcp
 ```
 
-注册后无需手动启动后端——任意工具首次调用 `vibeplan_*` MCP 工具时会自动唤醒本地 `127.0.0.1:3456` 服务。内置 8 个 MCP 工具：
+脚本会自动检测本机已安装的客户端，安全合并注册 `vibeplan` 标准 stdio MCP（不覆盖原有配置），并同步极简量化规则（[docs/VIBEPLAN_AGENT_RULES.md](docs/VIBEPLAN_AGENT_RULES.md)）：
+- **Claude Code**：注册至 `~/.claude.json`（用户级全局可用）并同步 `~/.claude/CLAUDE.md`
+- **Codex App**：注册至 `~/.codex/config.toml` 并同步 `~/.codex/AGENTS.md`
+- **Gemini / Antigravity**：合并注册至 `~/.gemini/config/mcp_config.json`
 
-- `vibeplan_start_plan`：在开发前一键将拆解计划同步到看板
-- `vibeplan_update_task`：实时上报步骤状态、百分比、产出摘要与 Token 消耗
-- `vibeplan_add_task`：执行过程中动态追加后续子任务
-- `vibeplan_fork_plan`：变更方案时分叉新版本条线并作废旧方案
-- `vibeplan_master_report`：发送主控阶段汇报或请求人工拍板
-- `vibeplan_check_human_response`：读取或轮询等待你在网页端的回复/验收结果
-- `vibeplan_get_state` / `vibeplan_export_markdown`：读取当前看板状态或导出 Markdown
+### 方式二：Cursor / Windsurf / Cline / Continue 等 MCP 客户端
 
-> 在 Claude Code 或 Codex App 中只需提示一句：**“先用 vibeplan MCP 把计划同步到看板，并在每一步推进时实时更新进度”** 即可在桌面端实时可视化追踪。
+在客户端的 MCP 配置中添加一段标准 stdio 配置（替换为你的实际克隆目录）：
+
+```json
+{
+  "mcpServers": {
+    "vibeplan": {
+      "command": "node",
+      "args": ["/path/to/vibeplan-studio/bin/vibeplan-mcp.mjs"]
+    }
+  }
+}
+```
+
+### 方式三：本地模型与自研 Agent 接入（Ollama / LM Studio / vLLM / Aider / Python）
+
+1. **接入 `vibeplan_bus` 并支持 `wake: true` 自动唤醒**：
+   复制模板 [docs/peers.example.json](docs/peers.example.json) 为 `data/peers.json`，按需填写你的本地模型端点或 CLI 命令：
+   - `"type": "ollama"` 或 `"openai"`：填写 `baseUrl`（如 `http://127.0.0.1:11434/v1`）与 `model`（密钥支持 `${ENV_VAR}` 环境变量引用）
+   - `"type": "cli"`：填写 `command` 与 `args`（使用 `{{prompt}}` 占位符）
+   - 也可通过 `POST /api/bus/peers` 动态写入自定义节点。
+
+2. **HTTP REST API / CLI 直连（无需 MCP）**：
+   - 同步计划：`POST /api/plans/quick-start`
+   - 上报进度：`POST /api/tasks/:id/progress` 或 `node bin/vibeplan-cli.mjs report-task <taskId> --status done --progress 100 --summary "完成"`
+   - 跨端发信/收信：`POST /api/bus/send`、`POST /api/bus/inbox`、`GET /api/bus/messages`
+   - 导出 Markdown：`GET /api/export?format=md`
+
+---
+
+## 精简 5 工具 MCP 清单
+
+为降低 Agent 上下文 Token 占用，MCP 接口已整合为 5 个低开销工具：
+
+- `vibeplan_start_plan`：立项并同步真实主控、动态 Sub-Agent 与有序步骤
+- `vibeplan_update`：支持单步或 `updates[]` 批量更新进度（`0/15/50/80/100`）、动态追加任务、汇报与开关 Sub-Agent（`closeAgents` / `reopenAgents`）
+- `vibeplan_fork_plan`：变更方案时分叉新版本条线
+- `vibeplan_state`：获取精简状态、轮询人工回复或导出 Markdown
+- `vibeplan_bus`：跨端消息总线（`send` / `inbox` / `list`，支持 `wake: true` 唤醒目标 CLI 或本地模型）
+
+---
 
 ## 运行测试
 
@@ -79,9 +102,7 @@ npm run install:mcp
 npm test
 ```
 
-使用 Node 原生测试运行器执行 `tests/e2e-verify.mjs` 端到端校验。
-
-全局量化进度与静默结果规范见 [docs/VIBEPLAN_AGENT_RULES.md](docs/VIBEPLAN_AGENT_RULES.md)。
+使用 Node 原生测试运行器执行隔离端到端测试（[tests/e2e-verify.mjs](tests/e2e-verify.mjs)），不会影响本机真实数据或外部会话。
 
 ## License
 

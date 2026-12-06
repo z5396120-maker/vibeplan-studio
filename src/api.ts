@@ -1,4 +1,10 @@
-import type { LLMConfig, ModelTier, WorkspaceState } from './types';
+import type {
+  AgentBusMessage,
+  BusPeerCapability,
+  LLMConfig,
+  ModelTier,
+  WorkspaceState,
+} from './types';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -139,6 +145,23 @@ export const api = {
     request<WorkspaceState>('/api/reset', {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+  getBusMessages: () =>
+    request<{
+      capabilities: Record<string, BusPeerCapability>;
+      messages: AgentBusMessage[];
+    }>('/api/bus/messages'),
+  sendBusMessage: (payload: {
+    from: string;
+    to: string;
+    content: string;
+    kind?: 'chat' | 'handoff' | 'review' | 'reply';
+    wake?: boolean;
+    waitSeconds?: number;
+  }) =>
+    request<{ ok: boolean; message: AgentBusMessage; wakeStatus: string }>('/api/bus/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   exportMarkdownUrl: '/api/export?format=md',
 };

@@ -2,9 +2,11 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFile } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { collectLocalTelemetry } from '../server/local-telemetry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -14,6 +16,10 @@ const BASE_URL = `http://127.0.0.1:${TEST_PORT}`;
 const TMP_DATA_FILE = path.join(
   os.tmpdir(),
   `vibeplan-e2e-${process.pid}-${Date.now()}.json`
+);
+const TMP_PEERS_FILE = path.join(
+  os.tmpdir(),
+  `vibeplan-peers-e2e-${process.pid}-${Date.now()}.json`
 );
 
 let serverProc = null;
@@ -162,6 +168,8 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
         ...process.env,
         PORT: String(TEST_PORT),
         VIBEPLAN_DATA_FILE: TMP_DATA_FILE,
+        VIBEPLAN_PEERS_FILE: TMP_PEERS_FILE,
+        VIBEPLAN_DISABLE_WAKE: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -528,86 +536,451 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
 
       const listRes = await rpc('tools/list', {});
       const toolNames = listRes.result.tools.map((t) => t.name);
-      assert.equal(toolNames.length, 8);
+      assert.equal(toolNames.length, 5);
       for (const expected of [
-        'vibeplan_get_state',
         'vibeplan_start_plan',
-        'vibeplan_update_task',
-        'vibeplan_add_task',
+        'vibeplan_update',
         'vibeplan_fork_plan',
-        'vibeplan_master_report',
-        'vibeplan_check_human_response',
-        'vibeplan_export_markdown',
+        'vibeplan_state',
+        'vibeplan_bus',
       ]) {
         assert.ok(toolNames.includes(expected), `Missing tool ${expected}`);
       }
+      const toolsJsonLen = JSON.stringify(listRes.result.tools).length;
+      assert.ok(toolsJsonLen < 3200, `Expected slimmed tools schema < 3200 chars, got ${toolsJsonLen}`);
 
+      // 9a. Solo-Master plan: zero fake Atlas/Nova/Pixel/Mint/Spark placeholders
+      const soloRes = await rpc('tools/call', {
+        name: 'vibeplan_start_plan',
+        arguments: {
+          projectName: 'Solo Master Plan',
+          planTitle: 'Solo Verification',
+          sourceClient: 'Claude Code',
+          master: { name: 'Claude Code', model: 'claude-fable-5-2' },
+          steps: [
+            { title: 'Step A: Analyze' },
+            { title: 'Step B: Implement' },
+          ],
+        },
+      });
+      assert.equal(soloRes.result.isError, false);
+      const soloStateRes = await apiJson('GET', '/api/state');
+      assert.equal(soloStateRes.data.agents.length, 1);
+      assert.equal(soloStateRes.data.agents[0].name, 'Claude Code');
+      assert.equal(soloStateRes.data.agents[0].model, 'claude-fable-5-2');
+      assert.equal(soloStateRes.data.departments.length, 0);
+
+      // 9b. Multi-agent plan with real collaborator in steps[]
       const startRes = await rpc('tools/call', {
         name: 'vibeplan_start_plan',
         arguments: {
           projectName: 'Codex MCP Live Test',
           planTitle: 'Implement MCP Integration',
-          sourceClient: 'Codex',
+          sourceClient: 'Claude Code',
+          master: { name: 'Claude Code', model: 'claude-fable-5-2' },
           steps: [
-            { title: 'Step 1: Implement server', dept: 'execution', agent: 'Nova' },
-            { title: 'Step 2: Verify tests', dept: 'review', agent: 'Spark' },
+            { title: 'Step 1: Implement server' },
+            { title: 'Step 2: Verify tests', dept: 'review', agent: 'Codex B' },
           ],
         },
       });
       assert.equal(startRes.result.isError, false);
+      const multiStateRes = await apiJson('GET', '/api/state');
+      assert.deepEqual(
+        multiStateRes.data.agents.map((a) => a.name),
+        ['Claude Code', 'Codex B']
+      );
+      assert.equal(multiStateRes.data.departments.length, 1);
       const started = JSON.parse(startRes.result.content[0].text);
-      assert.equal(started.projectName, 'Codex MCP Live Test');
+      assert.equal(started.ok, true);
+      assert.ok(started.trackId);
       assert.equal(started.tasks.length, 2);
 
       const firstTaskId = started.tasks[0].id;
-      const trackId = started.track.id;
+      const secondTaskId = started.tasks[1].id;
+      const trackId = started.trackId;
 
       const updateRes = await rpc('tools/call', {
-        name: 'vibeplan_update_task',
+        name: 'vibeplan_update',
         arguments: {
           taskId: firstTaskId,
           status: 'done',
           progress: 100,
-          outputSummary: 'MCP task done',
+          summary: 'MCP task done',
         },
       });
       assert.equal(updateRes.result.isError, false);
+      assert.ok(
+        updateRes.result.content[0].text.length < 180,
+        `Expected compact update response < 180 chars, got ${updateRes.result.content[0].text.length}`
+      );
       const updated = JSON.parse(updateRes.result.content[0].text);
-      assert.equal(updated.task.status, 'done');
-      assert.equal(updated.task.progress, 100);
+      assert.equal(updated.ok, true);
+      assert.equal(updated.updated, 1);
+      assert.equal(updated.pct, 100);
 
-      const addRes = await rpc('tools/call', {
-        name: 'vibeplan_add_task',
+      const batchRes = await rpc('tools/call', {
+        name: 'vibeplan_update',
         arguments: {
           trackId,
-          title: 'Step 3: Security audit',
-          dept: 'review',
-          agent: 'Mint',
+          updates: [{ taskId: secondTaskId, status: 'done', progress: 100, summary: 'Tests 10/10' }],
+          addTask: { title: 'Step 3: Audit', dept: 'review', agent: 'Mint' },
+          report: 'Codex MCP milestone update',
+          reportKind: 'review',
         },
       });
-      assert.equal(addRes.result.isError, false);
-      const added = JSON.parse(addRes.result.content[0].text);
-      assert.equal(added.task.title, 'Step 3: Security audit');
+      assert.equal(batchRes.result.isError, false);
+      assert.ok(batchRes.result.content[0].text.length < 180);
+      const batched = JSON.parse(batchRes.result.content[0].text);
+      assert.equal(batched.ok, true);
+      assert.equal(batched.updated, 1);
+      assert.ok(batched.addedTaskId);
+      assert.equal(batched.reported, true);
 
-      const reportRes = await rpc('tools/call', {
-        name: 'vibeplan_master_report',
+      const legacyRes = await rpc('tools/call', {
+        name: 'vibeplan_update_task',
         arguments: {
-          content: 'Codex MCP milestone update',
-          kind: 'report',
-          relatedTrackId: trackId,
+          taskId: batched.addedTaskId,
+          status: 'done',
+          progress: 100,
+          outputSummary: 'Legacy alias ok',
         },
       });
-      assert.equal(reportRes.result.isError, false);
+      assert.equal(legacyRes.result.isError, false);
+      assert.equal(JSON.parse(legacyRes.result.content[0].text).ok, true);
+
+      // 9c. Parallel second Master (replaceWorkspace: false) + Sub-Agent close/reopen lifecycle
+      const parallelRes = await rpc('tools/call', {
+        name: 'vibeplan_start_plan',
+        arguments: {
+          planTitle: 'Parallel Codex Plan',
+          sourceClient: 'Codex App',
+          master: { name: 'Codex App', model: 'gpt-6.2-sol' },
+          replaceWorkspace: false,
+          steps: [{ title: 'Parallel step 1' }, { title: 'Parallel step 2' }],
+        },
+      });
+      assert.equal(parallelRes.result.isError, false);
+
+      const closeSubRes = await rpc('tools/call', {
+        name: 'vibeplan_update',
+        arguments: { trackId, closeAgents: ['Codex B'] },
+      });
+      assert.equal(closeSubRes.result.isError, false);
+      assert.equal(JSON.parse(closeSubRes.result.content[0].text).lifecycleUpdated, true);
+
+      let afterCloseState = await apiJson('GET', '/api/state');
+      const masters = afterCloseState.data.agents.filter((a) => a.role === 'master');
+      assert.equal(masters.length, 2, 'Expected 2 parallel Master Agents');
+      const closedSub = afterCloseState.data.agents.find((a) => a.name === 'Codex B');
+      assert.equal(closedSub?.lifecycle, 'closed');
+
+      const reopenSubRes = await rpc('tools/call', {
+        name: 'vibeplan_update',
+        arguments: { trackId, reopenAgents: ['Codex B'] },
+      });
+      assert.equal(reopenSubRes.result.isError, false);
+      afterCloseState = await apiJson('GET', '/api/state');
+      const reopenedSub = afterCloseState.data.agents.find((a) => a.name === 'Codex B');
+      assert.equal(reopenedSub?.lifecycle, 'active');
+
+      const stateSummaryRes = await rpc('tools/call', {
+        name: 'vibeplan_state',
+        arguments: {},
+      });
+      assert.equal(stateSummaryRes.result.isError, false);
+      const summary = JSON.parse(stateSummaryRes.result.content[0].text);
+      assert.equal(summary.project, 'Codex MCP Live Test');
+      assert.ok(Array.isArray(summary.tracks));
 
       const checkRes = await rpc('tools/call', {
-        name: 'vibeplan_check_human_response',
+        name: 'vibeplan_state',
         arguments: { trackId, waitSeconds: 0 },
       });
       assert.equal(checkRes.result.isError, false);
       const checked = JSON.parse(checkRes.result.content[0].text);
       assert.equal(checked.trackId, trackId);
+
+      const mdRes = await rpc('tools/call', {
+        name: 'vibeplan_state',
+        arguments: { format: 'md' },
+      });
+      assert.equal(mdRes.result.isError, false);
+      assert.match(mdRes.result.content[0].text, /Codex MCP Live Test/);
     } finally {
       mcpProc.kill('SIGTERM');
+    }
+  });
+
+  it('10. collectLocalTelemetry parses Codex rate_limits & deduplicates Claude/Codex logs', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vibeplan-telemetry-test-'));
+    const codexDir = path.join(tmpRoot, 'codex', '2026', '12', '07');
+    const claudeDir = path.join(tmpRoot, 'claude', 'proj-a');
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const tenMinsAgoIso = new Date(nowMs - 600_000).toISOString();
+    const resetAtSec = Math.floor((nowMs + 3_600_000) / 1000);
+
+    try {
+      const codexLines = [
+        JSON.stringify({
+          timestamp: tenMinsAgoIso,
+          type: 'turn_context',
+          payload: { model: 'gpt-6.2-sol' },
+        }),
+        JSON.stringify({
+          timestamp: tenMinsAgoIso,
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { total_tokens: 15000 },
+              last_token_usage: { input_tokens: 12000, output_tokens: 3000 },
+            },
+            rate_limits: {
+              primary: { used_percent: 22, window_minutes: 300, resets_at: resetAtSec },
+              secondary: { used_percent: 35, window_minutes: 10080, resets_at: resetAtSec + 86400 },
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: tenMinsAgoIso,
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { total_tokens: 15000 },
+              last_token_usage: { input_tokens: 12000, output_tokens: 3000 },
+            },
+            rate_limits: {
+              primary: { used_percent: 22, window_minutes: 300, resets_at: resetAtSec },
+              secondary: { used_percent: 35, window_minutes: 10080, resets_at: resetAtSec + 86400 },
+            },
+          },
+        }),
+      ];
+      fs.writeFileSync(path.join(codexDir, 'rollout-test.jsonl'), codexLines.join('\n'), 'utf8');
+
+      // Stale >48h Codex file should be ignored when a recent (<24h) model exists
+      const staleIso = new Date(nowMs - 48 * 3600_000).toISOString();
+      const staleFile = path.join(codexDir, 'rollout-stale.jsonl');
+      fs.writeFileSync(
+        staleFile,
+        JSON.stringify({ timestamp: staleIso, type: 'turn_context', payload: { model: 'gpt-old-stale' } }),
+        'utf8'
+      );
+      const staleDate = new Date(nowMs - 48 * 3600_000);
+      fs.utimesSync(staleFile, staleDate, staleDate);
+
+      const claudeLines = [
+        JSON.stringify({
+          timestamp: tenMinsAgoIso,
+          message: {
+            id: 'msg_dup_1',
+            model: 'claude-fable-5-2',
+            usage: { input_tokens: 1000, cache_creation_input_tokens: 500, output_tokens: 50 },
+          },
+        }),
+        JSON.stringify({
+          timestamp: tenMinsAgoIso,
+          message: {
+            id: 'msg_dup_1',
+            model: 'claude-fable-5-2',
+            usage: { input_tokens: 1000, cache_creation_input_tokens: 500, output_tokens: 400 },
+          },
+        }),
+      ];
+      fs.writeFileSync(path.join(claudeDir, 'session-test.jsonl'), claudeLines.join('\n'), 'utf8');
+
+      const telemetry = collectLocalTelemetry({ claudeDir, codexDir, nowMs });
+      const codexQuota = telemetry.quotas.find((q) => q.model === 'gpt-6.2-sol');
+      assert.ok(codexQuota, 'Expected gpt-6.2-sol quota');
+      assert.equal(codexQuota.quotaKind, 'provider');
+      assert.equal(codexQuota.remainingPct, 78);
+      assert.match(codexQuota.remainingLabel, /5h 余 78%/);
+      assert.match(codexQuota.remainingLabel, /7d 余 65%/);
+      assert.equal(codexQuota.usageLastHourCalls, 1);
+      assert.equal(codexQuota.usageLastHourTokens, 15000);
+      assert.equal(
+        telemetry.quotas.some((q) => q.model === 'gpt-old-stale'),
+        false,
+        'Stale >24h model should be filtered out'
+      );
+
+      const claudeQuota = telemetry.quotas.find((q) => q.model === 'claude-fable-5-2');
+      assert.ok(claudeQuota, 'Expected claude-fable-5-2 quota');
+      assert.equal(claudeQuota.quotaKind, 'usage_only');
+      assert.equal(claudeQuota.remainingPct, null);
+      assert.equal(claudeQuota.usageLastHourCalls, 1);
+      assert.equal(claudeQuota.usageLastHourTokens, 1900);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('11. Three-Agent Bus (Claude <-> Codex <-> Gemini) routes messages, read receipts, and wake fallback', async () => {
+    const mcpProc = spawn(process.execPath, [path.join(PROJECT_ROOT, 'bin/vibeplan-mcp.mjs')], {
+      cwd: PROJECT_ROOT,
+      env: { ...process.env, VIBEPLAN_URL: BASE_URL },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const pending = new Map();
+    let buffer = '';
+    mcpProc.stdout.setEncoding('utf8');
+    mcpProc.stdout.on('data', (chunk) => {
+      buffer += chunk;
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const msg = JSON.parse(trimmed);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const { resolve } = pending.get(msg.id);
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      }
+    });
+
+    let nextId = 1;
+    const rpc = (method, params) =>
+      new Promise((resolve, reject) => {
+        const id = nextId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`MCP RPC timeout for ${method}`));
+        }, 5000);
+        pending.set(id, {
+          resolve: (msg) => {
+            clearTimeout(timer);
+            resolve(msg);
+          },
+        });
+        mcpProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+
+    try {
+      await rpc('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'bus-test', version: '1.0.0' },
+      });
+      mcpProc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+      const sendRes = await rpc('tools/call', {
+        name: 'vibeplan_bus',
+        arguments: {
+          action: 'send',
+          from: '@claude',
+          to: '@codex',
+          kind: 'review',
+          content: 'Please review PR #42',
+          wake: true,
+        },
+      });
+      assert.equal(sendRes.result.isError, false);
+      const sent = JSON.parse(sendRes.result.content[0].text);
+      assert.equal(sent.ok, true);
+      assert.equal(sent.wakeStatus, 'unavailable');
+
+      const codexInbox1 = await rpc('tools/call', {
+        name: 'vibeplan_bus',
+        arguments: { action: 'inbox', peer: 'codex' },
+      });
+      const inbox1Data = JSON.parse(codexInbox1.result.content[0].text);
+      assert.equal(inbox1Data.count, 1);
+      assert.equal(inbox1Data.msgs[0].from, 'claude');
+      assert.equal(inbox1Data.msgs[0].content, 'Please review PR #42');
+
+      const codexInbox2 = await rpc('tools/call', {
+        name: 'vibeplan_bus',
+        arguments: { action: 'inbox', peer: 'codex' },
+      });
+      assert.equal(JSON.parse(codexInbox2.result.content[0].text).count, 0);
+
+      const broadcastRes = await rpc('tools/call', {
+        name: 'vibeplan_bus',
+        arguments: {
+          action: 'send',
+          from: 'codex',
+          to: 'all',
+          kind: 'reply',
+          content: 'Review passed',
+        },
+      });
+      assert.equal(broadcastRes.result.isError, false);
+
+      const geminiInbox = await rpc('tools/call', {
+        name: 'vibeplan_bus',
+        arguments: { action: 'inbox', peer: 'gemini' },
+      });
+      const geminiData = JSON.parse(geminiInbox.result.content[0].text);
+      assert.equal(geminiData.count, 1);
+      assert.equal(geminiData.msgs[0].from, 'codex');
+      assert.equal(geminiData.msgs[0].content, 'Review passed');
+
+      const listRes = await apiJson('GET', '/api/bus/messages');
+      assert.equal(listRes.status, 200);
+      assert.ok(listRes.data.capabilities.claude);
+      assert.ok(listRes.data.capabilities.codex);
+      assert.ok(listRes.data.capabilities.gemini);
+      assert.ok(listRes.data.messages.length >= 2);
+    } finally {
+      mcpProc.kill('SIGTERM');
+    }
+  });
+
+  it('12. Custom local peer (Ollama/OpenAI compatible via peers.json) wakes & replies over bus', async () => {
+    const mockOllama = http.createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: 'Local Qwen: LGTM, 0 issues found.' } }],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => mockOllama.listen(0, '127.0.0.1', resolve));
+    const addr = mockOllama.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    try {
+      const saveRes = await apiJson('POST', '/api/bus/peers', {
+        peers: [
+          {
+            name: 'local-qwen',
+            type: 'ollama',
+            baseUrl,
+            model: 'qwen2.5-coder:32b',
+          },
+        ],
+      });
+      assert.equal(saveRes.status, 200);
+      assert.equal(saveRes.data.capabilities['local-qwen']?.mode, 'bus+wake');
+
+      const wakeRes = await apiJson('POST', '/api/bus/send', {
+        from: 'claude',
+        to: 'local-qwen',
+        kind: 'review',
+        content: 'Check auth.ts',
+        wake: true,
+        waitSeconds: 5,
+      });
+      assert.equal(wakeRes.status, 200);
+      assert.equal(wakeRes.data.wakeStatus, 'completed');
+      assert.match(wakeRes.data.reply?.content || '', /Local Qwen: LGTM/);
+    } finally {
+      mockOllama.close();
+      fs.rmSync(TMP_PEERS_FILE, { force: true });
     }
   });
 });
