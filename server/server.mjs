@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { WorkspaceStore } from './store.mjs';
 import { syncLocalTelemetryIntoStore } from './local-telemetry.mjs';
 import { pollTaskWatchers } from './task-watcher.mjs';
+import { recommendSubAgentRouting } from './model-router.mjs';
+import { syncHarnessSessionIntoStore } from './session-sync.mjs';
 import {
   sendBusMessage,
   readBusInbox,
@@ -69,6 +71,7 @@ function isLocalTelemetryEnabled() {
 if (isLocalTelemetryEnabled()) {
   try {
     syncLocalTelemetryIntoStore(store);
+    syncHarnessSessionIntoStore(store);
   } catch (err) {
     console.error('[telemetry] initial sync error:', err);
   }
@@ -82,6 +85,7 @@ if (isLocalTelemetryEnabled()) {
   setInterval(() => {
     try {
       pollTaskWatchers(store);
+      syncHarnessSessionIntoStore(store);
     } catch (err) {
       console.error('[task-watcher] poll error:', err);
     }
@@ -419,6 +423,23 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && pathname === '/api/telemetry/refresh') {
       const result = syncLocalTelemetryIntoStore(store);
       return sendJson(res, 200, result);
+    }
+
+    if (req.method === 'GET' && pathname === '/api/routing') {
+      const difficulty = url.searchParams.get('difficulty') || 'medium';
+      return sendJson(res, 200, recommendSubAgentRouting(store.getState(), { difficulty }));
+    }
+
+    if (req.method === 'POST' && pathname === '/api/quota-balance/toggle') {
+      const body = await readBody(req);
+      const state = store.getState();
+      state.quotaBalanceEnabled =
+        typeof body?.enabled === 'boolean' ? body.enabled : !Boolean(state.quotaBalanceEnabled);
+      store.broadcastState();
+      return sendJson(res, 200, {
+        quotaBalanceEnabled: state.quotaBalanceEnabled,
+        routing: recommendSubAgentRouting(state),
+      });
     }
 
     if (req.method === 'POST' && pathname === '/api/reset') {

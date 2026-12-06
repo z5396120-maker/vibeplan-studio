@@ -163,5 +163,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  toggleQuotaBalance: (enabled?: boolean) =>
+    request<{ quotaBalanceEnabled: boolean }>('/api/quota-balance/toggle', {
+      method: 'POST',
+      body: JSON.stringify(enabled === undefined ? {} : { enabled }),
+    }),
+  getRouting: (difficulty?: 'simple' | 'medium' | 'complex') =>
+    request<{
+      balanceEnabled: boolean;
+      recommended: { model: string; peer: string; headroom: number } | null;
+    }>(`/api/routing${difficulty ? `?difficulty=${difficulty}` : ''}`),
   exportMarkdownUrl: '/api/export?format=md',
 };

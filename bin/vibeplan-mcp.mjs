@@ -14,10 +14,11 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const SERVER_INSTRUCTIONS = [
   'VibePlan Studio board: http://127.0.0.1:3456/.',
   'Rules:',
-  '1. Output concise final results only (no process narration).',
+  '1. Conclusion-Only: NEVER output intermediate thinking or process narration; output final conclusions only.',
   '2. Tasks >=2 steps: call vibeplan_start_plan once with real master(name,model) & sourceClient; set steps[].agent/org[] only for real collaborators (omit for solo); keep replaceWorkspace:true.',
-  '3. Low-token updates: call vibeplan_update on step done/blocked or batch updates[]; scale 0%/15%/50%/80%/100%; summary<=40 chars.',
-  '4. Finish via report + reportKind:"review" on final vibeplan_update.',
+  '3. Save Tokens & Balance Quotas: pick Sub-Agent models by task difficulty (simple->fast, medium->balanced, complex->flagship); if returned routing.bal=true, prefer routing.pick / routing.peer to balance provider quotas.',
+  '4. Low-token updates: call vibeplan_update on step done/blocked or batch updates[]; scale 0%/15%/50%/80%/100%; summary<=40 chars.',
+  '5. Finish via report + reportKind:"review" on final vibeplan_update.',
 ].join('\n');
 
 const PROMPTS = [
@@ -330,15 +331,33 @@ async function checkHumanResponse({ trackId, waitSeconds = 0, sinceTimestamp }) 
   }
 }
 
+async function fetchCompactRouting() {
+  try {
+    const r = await apiJson('GET', '/api/routing');
+    return {
+      bal: Boolean(r.balanceEnabled),
+      simple: r.tiers?.simple?.model || null,
+      medium: r.tiers?.medium?.model || null,
+      complex: r.tiers?.complex?.model || null,
+      pick: r.recommended?.model || null,
+      peer: r.recommended?.peer || null,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'vibeplan_start_plan': {
       const res = await apiJson('POST', '/api/plans/quick-start', args);
+      const routing = await fetchCompactRouting();
       return {
         ok: true,
         trackId: res.track?.id,
         tasks: (res.tasks || []).map((t) => ({ id: t.id, title: t.title })),
         url: `${BASE_URL}/`,
+        ...(routing ? { routing } : {}),
       };
     }
     case 'vibeplan_update': {
@@ -484,7 +503,11 @@ async function handleToolCall(name, args = {}) {
         return await checkHumanResponse(args);
       }
       const state = await apiJson('GET', '/api/state');
-      return summarizeState(state);
+      const routing = await fetchCompactRouting();
+      return {
+        ...summarizeState(state),
+        ...(routing ? { routing } : {}),
+      };
     }
     case 'vibeplan_bus': {
       const action = args.action || 'list';

@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collectLocalTelemetry } from '../server/local-telemetry.mjs';
+import { extractConclusionMessagesFromClaudeJsonl } from '../server/session-sync.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -1039,6 +1040,74 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
       assert.ok(backdatedStart);
     } finally {
       fs.rmSync(tmpLog, { force: true });
+    }
+  });
+
+  it('14. Conclusion-only session sync strips thinking/tools and quota-balance toggle routes Sub-Agents', async () => {
+    const tmpJsonl = path.join(os.tmpdir(), `vibeplan-sync-${process.pid}-${Date.now()}.jsonl`);
+    const lines = [
+      JSON.stringify({
+        uuid: 'u1',
+        timestamp: '2026-12-07T01:00:00Z',
+        message: { role: 'user', content: 'Refactor auth middleware' },
+      }),
+      JSON.stringify({
+        uuid: 'a1',
+        timestamp: '2026-12-07T01:00:05Z',
+        message: {
+          id: 'msg_tool_turn',
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'Internal secret reasoning...' },
+            { type: 'tool_use', id: 't1', name: 'Read', input: { file: 'auth.ts' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        uuid: 'u2',
+        timestamp: '2026-12-07T01:00:06Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 't1', content: 'file contents...' }],
+        },
+      }),
+      JSON.stringify({
+        uuid: 'a2',
+        timestamp: '2026-12-07T01:00:10Z',
+        message: {
+          id: 'msg_final',
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'Final verification thought...' },
+            { type: 'text', text: 'Refactored auth.ts; tsc 0 err, 12/12 pass.' },
+          ],
+        },
+      }),
+    ];
+    fs.writeFileSync(tmpJsonl, lines.join('\n'), 'utf8');
+
+    try {
+      const extracted = extractConclusionMessagesFromClaudeJsonl(tmpJsonl, 10);
+      assert.equal(extracted.length, 2);
+      assert.equal(extracted[0].role, 'user');
+      assert.equal(extracted[0].content, 'Refactor auth middleware');
+      assert.equal(extracted[1].role, 'master');
+      assert.equal(extracted[1].content, 'Refactored auth.ts; tsc 0 err, 12/12 pass.');
+
+      const toggleOn = await apiJson('POST', '/api/quota-balance/toggle', { enabled: true });
+      assert.equal(toggleOn.status, 200);
+      assert.equal(toggleOn.data.quotaBalanceEnabled, true);
+      assert.equal(toggleOn.data.routing.balanceEnabled, true);
+      assert.ok(toggleOn.data.routing.recommended?.model);
+
+      const stateRes = await apiJson('GET', '/api/state');
+      assert.equal(stateRes.data.quotaBalanceEnabled, true);
+
+      const toggleOff = await apiJson('POST', '/api/quota-balance/toggle', { enabled: false });
+      assert.equal(toggleOff.status, 200);
+      assert.equal(toggleOff.data.quotaBalanceEnabled, false);
+    } finally {
+      fs.rmSync(tmpJsonl, { force: true });
     }
   });
 });

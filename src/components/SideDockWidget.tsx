@@ -20,6 +20,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Scale,
   Send,
   Shield,
   SkipForward,
@@ -34,6 +35,7 @@ import {
   type Agent,
   type Department,
   type Epic,
+  type HarnessSession,
   type MasterMessage,
   type Milestone,
   type ModelQuota,
@@ -66,6 +68,9 @@ interface SideDockWidgetProps {
   masterChatOpen: boolean;
   openMasterNonce: number;
   simulationRunning: boolean;
+  quotaBalanceEnabled?: boolean;
+  harnessSession?: HarnessSession | null;
+  onToggleQuotaBalance?: () => Promise<void>;
   onChangeDockState: (state: DockState) => void;
   onToggleSide: () => void;
   onSelectTrack: (trackId: string | null) => void;
@@ -150,6 +155,9 @@ export function SideDockWidget({
   masterChatOpen,
   openMasterNonce,
   simulationRunning,
+  quotaBalanceEnabled = false,
+  harnessSession = null,
+  onToggleQuotaBalance,
   onChangeDockState,
   onToggleSide,
   onSelectTrack,
@@ -921,8 +929,21 @@ export function SideDockWidget({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <MessageSquare size={13} color="var(--accent-blue)" />
                   <strong style={{ fontSize: 12.5 }}>
-                    与 {master?.name || 'Atlas'} 对话
+                    与 {master?.name || '主控'} 对话
                   </strong>
+                  {harnessSession && (
+                    <span
+                      className="dock-sync-pill"
+                      title={`已关联原会话 ${harnessSession.sessionId}（仅同步结论）`}
+                    >
+                      <span
+                        className={`dot ${
+                          harnessSession.status === 'idle' ? 'idle' : 'working'
+                        }`}
+                      />
+                      同步 {harnessSession.provider === 'claude' ? 'Claude Code' : harnessSession.provider} · 仅结论
+                    </span>
+                  )}
                   <span className="model-chip">{master?.model}</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -1691,18 +1712,43 @@ export function SideDockWidget({
               <div className="dock-quota-footer">
                 <div className="dock-quota-head">
                   <span>{hasLiveTelemetry ? '模型额度 · 实测' : '模型额度'}</span>
-                  <button
-                    className="dock-quota-info-btn"
-                    onClick={() => setShowAllQuotas((v) => !v)}
-                    title={
-                      showAllQuotas
-                        ? '收起全部模型'
-                        : `查看全部 ${modelQuotas.length} 个模型及过去 1 小时用量`
-                    }
-                  >
-                    <Info size={13} />
-                  </button>
+                  <div className="dock-quota-head-actions">
+                    {onToggleQuotaBalance && (
+                      <button
+                        className={`dock-balance-btn ${quotaBalanceEnabled ? 'is-on' : ''}`}
+                        onClick={() => void onToggleQuotaBalance()}
+                        title="开启后，主控 Agent 将按各供应商剩余额度自动路由 Sub-Agent 以平衡配额并省 Token"
+                      >
+                        <Scale size={11} />
+                        <span>{quotaBalanceEnabled ? '平衡额度 · 开' : '平衡额度'}</span>
+                      </button>
+                    )}
+                    <button
+                      className="dock-quota-info-btn"
+                      onClick={() => setShowAllQuotas((v) => !v)}
+                      title={
+                        showAllQuotas
+                          ? '收起全部模型'
+                          : `查看全部 ${modelQuotas.length} 个模型及过去 1 小时用量`
+                      }
+                    >
+                      <Info size={13} />
+                    </button>
+                  </div>
                 </div>
+
+                {quotaBalanceEnabled && (() => {
+                  const best = [...modelQuotas].sort((a, b) => {
+                    const ha = typeof a.remainingPct === 'number' ? a.remainingPct : 60;
+                    const hb = typeof b.remainingPct === 'number' ? b.remainingPct : 60;
+                    return hb - ha;
+                  })[0];
+                  return best ? (
+                    <div className="dock-balance-hint">
+                      自动平衡已开启 · 优先 Sub-Agent：{compactModelLabel(best.model)} · 省 Token 分级
+                    </div>
+                  ) : null;
+                })()}
 
                 <div className="dock-quota-rows">
                   {quotaList.map((q) => {

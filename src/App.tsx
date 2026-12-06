@@ -248,6 +248,11 @@ export default function App() {
             masterChatOpen={masterChatOpen}
             openMasterNonce={openMasterNonce}
             simulationRunning={state.simulationRunning}
+            quotaBalanceEnabled={Boolean(state.quotaBalanceEnabled)}
+            harnessSession={state.harnessSession || null}
+            onToggleQuotaBalance={async () => {
+              await api.toggleQuotaBalance();
+            }}
             onChangeDockState={setDockState}
             onToggleSide={() => setDockSide((s) => (s === 'right' ? 'left' : 'right'))}
             onSelectTrack={setDockSelectedTrackId}

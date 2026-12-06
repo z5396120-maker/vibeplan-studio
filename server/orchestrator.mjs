@@ -1,6 +1,9 @@
 import { uid, nowIso } from './store.mjs';
 import { createSeedState } from './seed.mjs';
 import { recordTaskDuration } from './task-watcher.mjs';
+import { recommendSubAgentRouting } from './model-router.mjs';
+import { forwardChatToClaudeSession } from './session-sync.mjs';
+import { sendBusMessage } from './agent-bus.mjs';
 
 const AVATAR_COLORS = ['#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ec4899', '#6366f1'];
 
@@ -839,7 +842,43 @@ export async function chatWithMaster(store, { message, trackId, selectedOption, 
     return { messages: state.masterMessages.slice(-2), ...created };
   }
 
-  // Case 2d: Executive progress report (default)
+  // Case 2d: Forward directly to active linked Harness session (Claude Code) when idle
+  if (
+    state.harnessSession?.provider === 'claude' &&
+    state.harnessSession?.sessionId &&
+    !state.llmConfig?.enabled
+  ) {
+    const fwd = await forwardChatToClaudeSession(state.harnessSession, cleanText);
+    if (fwd.mode === 'resumed' && fwd.reply) {
+      store.pushMasterMessage({
+        role: 'master',
+        kind: 'reply',
+        source: 'harness-sync',
+        content: fwd.reply,
+      });
+      store.broadcastState();
+      return { messages: state.masterMessages.slice(-2), mode: 'resumed' };
+    }
+    if (fwd.mode === 'busy') {
+      await sendBusMessage(store, {
+        from: 'human',
+        to: 'claude',
+        content: cleanText,
+        kind: 'chat',
+        pushToast: false,
+      });
+      store.pushMasterMessage({
+        role: 'master',
+        kind: 'brief',
+        source: 'harness-sync',
+        content: fwd.reason,
+      });
+      store.broadcastState();
+      return { messages: state.masterMessages.slice(-2), mode: 'busy' };
+    }
+  }
+
+  // Case 2e: Executive progress report (default fallback)
   const report = buildMasterStatusReport(state);
   store.consumeModelQuota(master.model, 1);
   store.pushMasterMessage({
@@ -1567,9 +1606,25 @@ export function quickStartPlan(store, payload = {}) {
     departments = realOrg.departments;
     commChannels = realOrg.commChannels;
 
+    if (prev.quotaBalanceEnabled) {
+      const routing = recommendSubAgentRouting(prev, { difficulty: 'medium' });
+      const balancedModel = routing.recommended?.model;
+      if (balancedModel) {
+        for (const ag of agents) {
+          if (ag.role === 'sub') {
+            ag.model = balancedModel;
+          }
+        }
+      }
+    }
+
     store.state = {
       projectName,
       simulationRunning: false,
+      quotaBalanceEnabled: Boolean(prev.quotaBalanceEnabled),
+      harnessSession: prev.harnessSession || null,
+      taskDurations: prev.taskDurations || {},
+      agentMessages: prev.agentMessages || [],
       llmConfig,
       modelQuotas,
       agents,

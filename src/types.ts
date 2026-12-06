@@ -178,6 +178,8 @@ export interface LLMConfig {
 
 export interface MasterMessage {
   id: string;
+  externalId?: string;
+  source?: string;
   role: 'master' | 'user';
   timestamp: string;
   content: string;
@@ -185,6 +187,15 @@ export interface MasterMessage {
   kind?: 'brief' | 'decision' | 'review' | 'reply' | 'fork';
   options?: string[];
   resolved?: boolean;
+}
+
+export interface HarnessSession {
+  provider: string;
+  sessionId: string;
+  cwd?: string;
+  name?: string;
+  status?: string;
+  updatedAt?: string;
 }
 
 export interface AgentBusMessage {
@@ -223,6 +234,8 @@ export interface WorkspaceState {
   notifications: NotificationItem[];
   masterMessages: MasterMessage[];
   agentMessages?: AgentBusMessage[];
+  quotaBalanceEnabled?: boolean;
+  harnessSession?: HarnessSession | null;
 }
 
 export const TIER_LABEL: Record<ModelTier, string> = {
