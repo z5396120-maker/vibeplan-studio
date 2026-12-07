@@ -2,8 +2,8 @@ import { loadCustomPeers } from './agent-bus.mjs';
 
 export function classifyModelTier(modelName) {
   const m = String(modelName || '').toLowerCase();
-  if (/(haiku|flash|mini|nano|8b|7b|small)/.test(m)) return 'simple';
-  if (/(opus|fable|6\.2|o1|o3|pro-max|70b|405b)/.test(m)) return 'complex';
+  if (/(flash-lite|haiku|flash|mini|nano|8b|7b|small)/.test(m)) return 'simple';
+  if (/(opus|fable|6\.2|\bo[134]\b|\bpro\b|pro-max|70b|405b)/.test(m)) return 'complex';
   return 'medium';
 }
 

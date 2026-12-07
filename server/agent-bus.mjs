@@ -84,7 +84,7 @@ export function normalizePeer(name) {
   return clean;
 }
 
-function findExecutable(candidates) {
+function findExecutable(candidates, extraPaths = []) {
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   const localBin = path.join(os.homedir(), '.local', 'bin');
   if (!pathDirs.includes(localBin)) {
@@ -103,13 +103,26 @@ function findExecutable(candidates) {
       }
     }
   }
+
+  for (const absPath of extraPaths) {
+    try {
+      fs.accessSync(absPath, fs.constants.X_OK);
+      const stat = fs.statSync(absPath);
+      if (stat.isFile()) return absPath;
+    } catch {
+      // Not found or not executable
+    }
+  }
   return null;
 }
 
 export function getBusCapabilities() {
   const claudeBin = findExecutable(['claude']);
   const geminiBin = findExecutable(['agy', 'gemini']);
-  const codexBin = findExecutable(['codex']);
+  const codexBin = findExecutable(['codex'], [
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex',
+    '/Applications/Codex.app/Contents/Resources/codex',
+  ]);
 
   const caps = {
     claude: {

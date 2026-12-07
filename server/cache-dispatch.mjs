@@ -8,12 +8,12 @@ const FIVE_MIN_MS = 5 * 60 * 1000;
 const CALIBRATION_TTL_MS = 60_000;
 
 export const PROVIDER_CACHE_PRICING = {
-  anthropic: { writeMult: 1.25, readMult: 0.1, ttlMs: FIVE_MIN_MS },
-  claude: { writeMult: 1.25, readMult: 0.1, ttlMs: FIVE_MIN_MS },
-  openai: { writeMult: 1.0, readMult: 0.25, ttlMs: 10 * 60 * 1000 },
-  codex: { writeMult: 1.0, readMult: 0.25, ttlMs: 10 * 60 * 1000 },
-  gemini: { writeMult: 1.0, readMult: 0.25, ttlMs: FIVE_MIN_MS },
-  local: { writeMult: 0.0, readMult: 0.0, ttlMs: 60 * 60 * 1000 },
+  anthropic: { writeMult: 1.25, readMult: 0.1, outMult: 5.0, ttlMs: FIVE_MIN_MS },
+  claude: { writeMult: 1.25, readMult: 0.1, outMult: 5.0, ttlMs: FIVE_MIN_MS },
+  openai: { writeMult: 1.0, readMult: 0.25, outMult: 4.0, ttlMs: 10 * 60 * 1000 },
+  codex: { writeMult: 1.0, readMult: 0.25, outMult: 4.0, ttlMs: 10 * 60 * 1000 },
+  gemini: { writeMult: 1.0, readMult: 0.25, outMult: 4.0, ttlMs: FIVE_MIN_MS },
+  local: { writeMult: 0.0, readMult: 0.0, outMult: 0.0, ttlMs: 60 * 60 * 1000 },
 };
 
 export const DEFAULT_CALIBRATION = {
@@ -60,8 +60,10 @@ function walkJsonl(dir, out = []) {
 export function getModelPriceFactor(modelName, provider = '') {
   const peer = inferProviderPeer(modelName, provider);
   if (peer === 'local' || String(provider).toLowerCase() === 'local') return 0.0;
+  const m = String(modelName || '').toLowerCase();
+  if (/(flash-lite|nano)/.test(m)) return 0.1;
   const tier = classifyModelTier(modelName);
-  if (tier === 'simple') return 0.2;
+  if (tier === 'simple') return peer === 'gemini' ? 0.25 : 0.2;
   if (tier === 'complex') return 1.0;
   return 0.6;
 }
@@ -198,9 +200,9 @@ export function calibrateCacheProfile(options = {}) {
     if (effD > 5_000) {
       alphas.push(Math.min(1.0, Math.max(0.2, (avgCtx - p0) / effD)));
     }
-    const cappedOut = Math.min(last.output, 1_500);
-    if (turns.length <= 12) shortSummaries.push(cappedOut);
-    else longSummaries.push(cappedOut);
+    const finalOut = Math.max(0, Number(last.output || 0));
+    if (turns.length <= 12) shortSummaries.push(finalOut);
+    else longSummaries.push(finalOut);
   }
 
   const profile = {
@@ -333,14 +335,16 @@ export function computeV4DispatchCosts({
     subFactor *
       (turn1PrefixCost +
         subPricing.writeMult * D +
-        subPricing.readMult * (P0 + alpha * effD) * Math.max(0, T - 1)) +
+        subPricing.readMult * (P0 + alpha * effD) * Math.max(0, T - 1) +
+        (subPricing.outMult ?? 4.0) * estSummary) +
     parentFactor * parentPricing.writeMult * estSummary;
 
   const soloCost =
     parentFactor *
     (parentPricing.writeMult * D +
       parentPricing.readMult * (mainCtx + alpha * effD) * Math.max(0, T - 1) +
-      parentPricing.readMult * effD * remTurns);
+      parentPricing.readMult * effD * remTurns +
+      (parentPricing.outMult ?? 4.0) * estSummary);
 
   const savingsPct = soloCost > 0 ? +(((soloCost - subCost) / soloCost) * 100).toFixed(1) : 0;
 
