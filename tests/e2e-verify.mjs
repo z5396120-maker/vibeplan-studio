@@ -519,6 +519,8 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
       });
       assert.equal(initRes.result.serverInfo.name, 'vibeplan');
       assert.ok(initRes.result.capabilities.prompts);
+      assert.match(initRes.result.instructions, /restate/i);
+      assert.match(initRes.result.instructions, /one by one/i);
       assert.match(initRes.result.instructions, /15%/);
       assert.match(initRes.result.instructions, /50%/);
       assert.match(initRes.result.instructions, /80%/);
@@ -1109,5 +1111,45 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
     } finally {
       fs.rmSync(tmpJsonl, { force: true });
     }
+  });
+
+  it('15. Requirements alignment gate restates in plain language, clarifies one by one, then starts plan', async () => {
+    const resetRes = await apiJson('POST', '/api/reset');
+    assert.equal(resetRes.status, 200);
+    const initialTrackCount = resetRes.data.tracks.length;
+
+    const firstRes = await apiJson('POST', '/api/master/chat', {
+      message: '我想开发一个自动归档旧任务的新功能',
+    });
+    assert.equal(firstRes.status, 200);
+
+    let stateRes = await apiJson('GET', '/api/state');
+    assert.equal(stateRes.data.tracks.length, initialTrackCount, 'Should not create track before alignment');
+    assert.equal(stateRes.data.pendingAlignment?.status, 'clarifying');
+    assert.equal(stateRes.data.pendingAlignment?.currentQuestionIdx, 0);
+    const firstMasterMsg = stateRes.data.masterMessages[stateRes.data.masterMessages.length - 1];
+    assert.match(firstMasterMsg.content, /复述/);
+    assert.match(firstMasterMsg.content, /1\//);
+
+    const secondRes = await apiJson('POST', '/api/master/chat', {
+      message: '按推荐方案',
+    });
+    assert.equal(secondRes.status, 200);
+
+    stateRes = await apiJson('GET', '/api/state');
+    assert.equal(stateRes.data.tracks.length, initialTrackCount, 'Should still wait until all questions clarified');
+    assert.equal(stateRes.data.pendingAlignment?.currentQuestionIdx, 1);
+    assert.equal(stateRes.data.pendingAlignment?.answers?.length, 1);
+    const secondMasterMsg = stateRes.data.masterMessages[stateRes.data.masterMessages.length - 1];
+    assert.match(secondMasterMsg.content, /2\//);
+
+    const confirmRes = await apiJson('POST', '/api/master/chat', {
+      message: '全部明确，直接开始',
+    });
+    assert.equal(confirmRes.status, 200);
+
+    stateRes = await apiJson('GET', '/api/state');
+    assert.equal(stateRes.data.pendingAlignment, null);
+    assert.equal(stateRes.data.tracks.length, initialTrackCount + 1);
   });
 });

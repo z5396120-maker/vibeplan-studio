@@ -37,6 +37,7 @@ export class WorkspaceStore {
         this.state.taskDurations = this.state.taskDurations || {};
         this.state.quotaBalanceEnabled = Boolean(this.state.quotaBalanceEnabled);
         this.state.harnessSession = this.state.harnessSession || null;
+        this.state.pendingAlignment = this.state.pendingAlignment || null;
         this.state.revisions = this.state.revisions || [];
         this.state.notifications = this.state.notifications || [];
         this.state.tracks = (this.state.tracks || []).map((t) => ({
@@ -80,6 +81,7 @@ export class WorkspaceStore {
     this.state.taskDurations = this.state.taskDurations || {};
     this.state.quotaBalanceEnabled = false;
     this.state.harnessSession = null;
+    this.state.pendingAlignment = null;
     this.save();
     this.emit('state', this.state);
     return this.state;

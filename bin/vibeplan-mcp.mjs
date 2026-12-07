@@ -14,17 +14,18 @@ const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
 const SERVER_INSTRUCTIONS = [
   'VibePlan Studio board: http://127.0.0.1:3456/.',
   'Rules:',
-  '1. Conclusion-Only: NEVER output intermediate thinking or process narration; output final conclusions only.',
-  '2. Tasks >=2 steps: call vibeplan_start_plan once with real master(name,model) & sourceClient; set steps[].agent/org[] only for real collaborators (omit for solo); keep replaceWorkspace:true.',
-  '3. Save Tokens & Balance Quotas: pick Sub-Agent models by task difficulty (simple->fast, medium->balanced, complex->flagship); if returned routing.bal=true, prefer routing.pick / routing.peer to balance provider quotas.',
-  '4. Low-token updates: call vibeplan_update on step done/blocked or batch updates[]; scale 0%/15%/50%/80%/100%; summary<=40 chars.',
-  '5. Finish via report + reportKind:"review" on final vibeplan_update.',
+  '1. Align Before Coding (New Features/Tasks): First restate the user\'s desired outcome in plain, non-technical language, then ask clarifying questions one by one for every unclear point (with recommended options). Do NOT edit code or start execution until all points are clear and confirmed.',
+  '2. Conclusion-Only: During execution, NEVER output intermediate thinking or process narration; output final conclusions only.',
+  '3. Tasks >=2 steps: call vibeplan_start_plan once with real master(name,model) & sourceClient; set steps[].agent/org[] only for real collaborators (omit for solo); keep replaceWorkspace:true.',
+  '4. Save Tokens & Balance Quotas: pick Sub-Agent models by task difficulty (simple->fast, medium->balanced, complex->flagship); if returned routing.bal=true, prefer routing.pick / routing.peer to balance provider quotas.',
+  '5. Low-token updates: call vibeplan_update on step done/blocked or batch updates[]; scale 0%/15%/50%/80%/100%; summary<=40 chars.',
+  '6. Finish via report + reportKind:"review" on final vibeplan_update.',
 ].join('\n');
 
 const PROMPTS = [
   {
     name: 'vibeplan_execute',
-    description: '按低 Token 量化进度（0/15/50/80/100%）执行任务',
+    description: '新功能先通俗复述并逐项澄清需求，确认后按低 Token 量化进度（0/15/50/80/100%）执行',
     arguments: [
       {
         name: 'task',

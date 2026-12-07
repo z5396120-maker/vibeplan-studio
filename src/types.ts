@@ -198,6 +198,17 @@ export interface HarnessSession {
   updatedAt?: string;
 }
 
+export interface PendingAlignment {
+  id: string;
+  rawPrompt: string;
+  plainRestatement: string;
+  questions: string[];
+  answers: Array<{ q: string; a: string }>;
+  currentQuestionIdx: number;
+  status: 'clarifying' | 'confirmed';
+  createdAt: string;
+}
+
 export interface AgentBusMessage {
   id: string;
   from: string;
@@ -236,6 +247,7 @@ export interface WorkspaceState {
   agentMessages?: AgentBusMessage[];
   quotaBalanceEnabled?: boolean;
   harnessSession?: HarnessSession | null;
+  pendingAlignment?: PendingAlignment | null;
 }
 
 export const TIER_LABEL: Record<ModelTier, string> = {

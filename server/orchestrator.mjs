@@ -734,6 +734,30 @@ function buildMasterStatusReport(state) {
   return `当前共 ${activeTracks.length} 条生效计划（另有 ${supersededCount} 条已作废归档）：\n${lines.join('\n')}`;
 }
 
+function buildAlignmentDraft(rawPrompt) {
+  const cleanedGoal = String(rawPrompt || '')
+    .trim()
+    .replace(/^(我想|帮我|请帮我|麻烦|请|需要|我要|准备|打算|想要|开发一个|新增一个|增加一个|做一个|加上一个|开发|新增|增加|做个|加上)+/, '')
+    .replace(/(的新功能|的功能|功能|需求|任务)+$/, '')
+    .trim();
+  const goalText = cleanedGoal || String(rawPrompt || '').trim();
+  const plainRestatement = `你的目标是让系统支持「${goalText}」，用起来顺手直观，并且不影响现有功能的正常使用。`;
+  const questions = [
+    `触发方式与使用场景：你希望在什么入口或时机触发「${goalText}」？（推荐：先提供明确的操作入口，同时支持按需自动触发）`,
+    `异常与边界处理：遇到空数据、重复操作或执行失败时，希望如何提示和兜底？（推荐：保留原状不破坏数据，并给出清晰可读的提示）`,
+    `验收标准与兼容范围：做到什么效果算达标？是否需要完全兼容现有历史数据与流程？（推荐：核心路径跑通且完全兼容现有流程）`,
+  ];
+  return { plainRestatement, questions };
+}
+
+function resolvePendingAlignmentMessages(state) {
+  for (const m of state.masterMessages || []) {
+    if (m.role === 'master' && m.kind === 'decision' && !m.relatedTrackId && m.resolved === false) {
+      m.resolved = true;
+    }
+  }
+}
+
 export async function chatWithMaster(store, { message, trackId, selectedOption, action }) {
   const state = store.getState();
   const master = state.agents.find((a) => a.role === 'master') || state.agents[0];
@@ -776,6 +800,77 @@ export async function chatWithMaster(store, { message, trackId, selectedOption, 
     });
     store.broadcastState();
     return { messages: state.masterMessages.slice(-2) };
+  }
+
+  // Case 1b: Active requirements alignment clarification gate
+  if (state.pendingAlignment?.status === 'clarifying') {
+    const pending = state.pendingAlignment;
+    resolvePendingAlignmentMessages(state);
+
+    if (/(取消|算了|重来|不用做了)/.test(cleanText)) {
+      state.pendingAlignment = null;
+      store.pushMasterMessage({
+        role: 'master',
+        kind: 'reply',
+        content: '好的，已取消本次需求对齐与建单。有新想法随时告诉我。',
+      });
+      store.broadcastState();
+      return { messages: state.masterMessages.slice(-2), alignmentCancelled: true };
+    }
+
+    const buildEnrichedPrompt = () => {
+      const qaLines = pending.answers.map((item, i) => `${i + 1}. ${item.q} => ${item.a}`);
+      return qaLines.length
+        ? `${pending.rawPrompt}\n已确认需求细节：\n${qaLines.join('\n')}`
+        : pending.rawPrompt;
+    };
+
+    if (/(跳过追问|直接开始|全部明确|都明确了|确认开始|开始做)/.test(cleanText)) {
+      const enrichedPrompt = buildEnrichedPrompt();
+      state.pendingAlignment = null;
+      store.pushMasterMessage({
+        role: 'master',
+        kind: 'brief',
+        content: '需求已全部明确，现在按确认后的效果开始制定计划并执行。',
+      });
+      const created = await createFeaturePlan(store, {
+        prompt: enrichedPrompt,
+        autoSpawnSubAgent: false,
+      });
+      return { messages: state.masterMessages.slice(-2), alignmentConfirmed: true, ...created };
+    }
+
+    const currentQ = pending.questions[pending.currentQuestionIdx] || '补充细节';
+    pending.answers.push({ q: currentQ, a: cleanText });
+    pending.currentQuestionIdx += 1;
+
+    if (pending.currentQuestionIdx < pending.questions.length) {
+      const total = pending.questions.length;
+      const nextNum = pending.currentQuestionIdx + 1;
+      const nextQ = pending.questions[pending.currentQuestionIdx];
+      store.pushMasterMessage({
+        role: 'master',
+        kind: 'decision',
+        resolved: false,
+        options: ['按推荐方案', '全部明确，直接开始'],
+        content: `收到（已确认 ${pending.currentQuestionIdx}/${total}）。\n接下来确认第 ${nextNum}/${total} 个不明确点：\n${nextQ}`,
+      });
+      store.broadcastState();
+      return { messages: state.masterMessages.slice(-2), pendingAlignment: pending };
+    }
+
+    const enrichedPrompt = buildEnrichedPrompt();
+    state.pendingAlignment = null;
+    store.pushMasterMessage({
+      role: 'master',
+      kind: 'brief',
+      content: `需求细节已全部明确（共 ${pending.questions.length} 项），现在按确认后的效果开始制定计划并执行。`,
+    });
+    const created = await createFeaturePlan(store, {
+      prompt: enrichedPrompt,
+      autoSpawnSubAgent: false,
+    });
+    return { messages: state.masterMessages.slice(-2), alignmentConfirmed: true, ...created };
   }
 
   const lower = cleanText.toLowerCase();
@@ -833,16 +928,7 @@ export async function chatWithMaster(store, { message, trackId, selectedOption, 
     }
   }
 
-  // Case 2c: Create a new feature plan
-  if (/(新增|增加|开发|做个|加上|功能|需求)/.test(cleanText)) {
-    const created = await createFeaturePlan(store, {
-      prompt: cleanText,
-      autoSpawnSubAgent: false,
-    });
-    return { messages: state.masterMessages.slice(-2), ...created };
-  }
-
-  // Case 2d: Forward directly to active linked Harness session (Claude Code) when idle
+  // Case 2c-pre: Forward directly to active linked Harness session (Claude Code) when idle
   if (
     state.harnessSession?.provider === 'claude' &&
     state.harnessSession?.sessionId &&
@@ -876,6 +962,30 @@ export async function chatWithMaster(store, { message, trackId, selectedOption, 
       store.broadcastState();
       return { messages: state.masterMessages.slice(-2), mode: 'busy' };
     }
+  }
+
+  // Case 2c: New feature / task -> plain-language restatement + clarify one by one before creating plan
+  if (/(新增|增加|开发|做个|加上|功能|需求|新任务)/.test(cleanText)) {
+    const { plainRestatement, questions } = buildAlignmentDraft(cleanText);
+    state.pendingAlignment = {
+      id: uid('align'),
+      rawPrompt: cleanText,
+      plainRestatement,
+      questions,
+      answers: [],
+      currentQuestionIdx: 0,
+      status: 'clarifying',
+      createdAt: nowIso(),
+    };
+    store.pushMasterMessage({
+      role: 'master',
+      kind: 'decision',
+      resolved: false,
+      options: ['按推荐方案', '跳过追问，直接开始'],
+      content: `我先用通俗的话复述一下你想达到的效果：\n${plainRestatement}\n\n在动手前有 ${questions.length} 个细节想挨个和你确认，全部明确后再开始做。\n先确认第 1/${questions.length} 个问题：\n${questions[0]}`,
+    });
+    store.broadcastState();
+    return { messages: state.masterMessages.slice(-2), pendingAlignment: state.pendingAlignment };
   }
 
   // Case 2e: Executive progress report (default fallback)

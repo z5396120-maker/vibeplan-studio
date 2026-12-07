@@ -983,7 +983,6 @@ export function SideDockWidget({
                     {msg.role === 'master' &&
                       msg.kind === 'decision' &&
                       msg.resolved === false &&
-                      msg.relatedTrackId &&
                       msg.options && (
                         <div className="chat-quick-actions">
                           {msg.options.map((opt) => (
@@ -992,12 +991,16 @@ export function SideDockWidget({
                               className="chat-option-btn"
                               disabled={submitting}
                               onClick={() =>
-                                onMasterChat({
-                                  message: '',
-                                  trackId: msg.relatedTrackId,
-                                  selectedOption: opt,
-                                  action: 'reply',
-                                })
+                                msg.relatedTrackId
+                                  ? onMasterChat({
+                                      message: '',
+                                      trackId: msg.relatedTrackId,
+                                      selectedOption: opt,
+                                      action: 'reply',
+                                    })
+                                  : onMasterChat({
+                                      message: opt,
+                                    })
                               }
                             >
                               {opt}

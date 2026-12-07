@@ -299,7 +299,7 @@ export async function forwardChatToClaudeSession(harnessSession, message, option
         '-p',
         message,
         '--append-system-prompt',
-        '只输出最终结论（改动文件、量化验证数据或明确阻塞），严禁输出中间思考、寒暄或过程复述。',
+        '若是新功能或新任务且需求尚未完全明确：先用通俗语言复述用户想要的效果，再把不明确的地方挨个追问确认，全部明确后再开始动手；进入执行阶段后只输出最终结论（改动文件、量化验证数据或明确阻塞），严禁输出中间思考、寒暄或过程复述。',
       ],
       {
         cwd: safeCwd,
