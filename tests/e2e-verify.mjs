@@ -1152,4 +1152,48 @@ describe('VibePlan Studio E2E Verification (Isolated Port 3469)', () => {
     assert.equal(stateRes.data.pendingAlignment, null);
     assert.equal(stateRes.data.tracks.length, initialTrackCount + 1);
   });
+
+  it('16. Cache-aware v4 dispatch advisor recommends solo on tiny light-main edits and spawn_* on heavy main context', async () => {
+    // 16a. Light main (20k), tiny cold flagship edit -> should stay solo (eat warm cache)
+    const soloEval = await apiJson('POST', '/api/dispatch/evaluate', {
+      title: 'Fix typo in README',
+      steps: [{ title: 'Edit typo' }],
+      cMain: 20000,
+      estTurns: 2,
+      estDirtyTokens: 4000,
+      rAfter: 1,
+      parentModel: 'claude-opus-4',
+      subModel: 'claude-opus-4',
+      isWarmPrefix: false,
+    });
+    assert.equal(soloEval.status, 200);
+    assert.equal(soloEval.data.dispatch.action, 'solo');
+    assert.equal(soloEval.data.dispatch.recommendSub, false);
+
+    // 16b. Heavy main (120k), log/search task with fast sub-agent -> should spawn_fast with strong savings
+    const spawnEval = await apiJson('POST', '/api/dispatch/evaluate', {
+      title: 'Run full E2E regression and grep logs',
+      steps: [
+        { title: 'Scan failure logs' },
+        { title: 'Run full test suite' },
+        { title: 'Summarize root cause' },
+      ],
+      difficulty: 'simple',
+      cMain: 120000,
+      parentModel: 'claude-opus-4',
+      subModel: 'claude-haiku-4',
+      isWarmPrefix: true,
+    });
+    assert.equal(spawnEval.status, 200);
+    assert.equal(spawnEval.data.dispatch.action, 'spawn_fast');
+    assert.equal(spawnEval.data.dispatch.recommendSub, true);
+    assert.ok(spawnEval.data.dispatch.savingsPct > 50, `Expected >50% savings, got ${spawnEval.data.dispatch.savingsPct}`);
+
+    // 16c. GET /api/routing includes dispatch summary
+    const routeRes = await apiJson('GET', '/api/routing?difficulty=medium');
+    assert.equal(routeRes.status, 200);
+    assert.ok(routeRes.data.dispatch?.action);
+    assert.equal(typeof routeRes.data.dispatch?.soloCostK, 'number');
+    assert.equal(typeof routeRes.data.dispatch?.subCostK, 'number');
+  });
 });

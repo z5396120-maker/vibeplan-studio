@@ -6,6 +6,7 @@ import { WorkspaceStore } from './store.mjs';
 import { syncLocalTelemetryIntoStore } from './local-telemetry.mjs';
 import { pollTaskWatchers } from './task-watcher.mjs';
 import { recommendSubAgentRouting } from './model-router.mjs';
+import { evaluateCacheDispatch } from './cache-dispatch.mjs';
 import { syncHarnessSessionIntoStore } from './session-sync.mjs';
 import {
   sendBusMessage,
@@ -427,7 +428,36 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && pathname === '/api/routing') {
       const difficulty = url.searchParams.get('difficulty') || 'medium';
-      return sendJson(res, 200, recommendSubAgentRouting(store.getState(), { difficulty }));
+      const state = store.getState();
+      const routing = recommendSubAgentRouting(state, { difficulty });
+      const title = url.searchParams.get('title') || '';
+      const filesCount = url.searchParams.get('filesCount')
+        ? Number(url.searchParams.get('filesCount'))
+        : null;
+      const cMain = url.searchParams.get('cMain')
+        ? Number(url.searchParams.get('cMain'))
+        : undefined;
+      const dispatch = evaluateCacheDispatch(state, {
+        routing,
+        difficulty,
+        title,
+        filesCount,
+        cMain,
+      });
+      return sendJson(res, 200, { ...routing, dispatch });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/dispatch/evaluate') {
+      const body = await readBody(req);
+      const state = store.getState();
+      const difficulty = body?.difficulty || 'medium';
+      const routing = recommendSubAgentRouting(state, { difficulty });
+      const dispatch = evaluateCacheDispatch(state, {
+        ...body,
+        routing,
+        difficulty,
+      });
+      return sendJson(res, 200, { routing, dispatch });
     }
 
     if (req.method === 'POST' && pathname === '/api/quota-balance/toggle') {

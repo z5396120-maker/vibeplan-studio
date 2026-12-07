@@ -17,7 +17,7 @@ const SERVER_INSTRUCTIONS = [
   '1. Align Before Coding (New Features/Tasks): First restate the user\'s desired outcome in plain, non-technical language, then ask clarifying questions one by one for every unclear point (with recommended options). Do NOT edit code or start execution until all points are clear and confirmed.',
   '2. Conclusion-Only: During execution, NEVER output intermediate thinking or process narration; output final conclusions only.',
   '3. Tasks >=2 steps: call vibeplan_start_plan once with real master(name,model) & sourceClient; set steps[].agent/org[] only for real collaborators (omit for solo); keep replaceWorkspace:true.',
-  '4. Save Tokens & Balance Quotas: pick Sub-Agent models by task difficulty (simple->fast, medium->balanced, complex->flagship); if returned routing.bal=true, prefer routing.pick / routing.peer to balance provider quotas.',
+  '4. Save Tokens, Cache-Aware Dispatch & Balance Quotas: follow routing.disp.act ("solo" keeps hot cache in Master; "spawn_*" dispatches Sub-Agent by difficulty); if routing.bal=true, prefer routing.pick / routing.peer to balance quotas.',
   '5. Low-token updates: call vibeplan_update on step done/blocked or batch updates[]; scale 0%/15%/50%/80%/100%; summary<=40 chars.',
   '6. Finish via report + reportKind:"review" on final vibeplan_update.',
 ].join('\n');
@@ -332,9 +332,21 @@ async function checkHumanResponse({ trackId, waitSeconds = 0, sinceTimestamp }) 
   }
 }
 
-async function fetchCompactRouting() {
+async function fetchCompactRouting(planArgs = null) {
   try {
-    const r = await apiJson('GET', '/api/routing');
+    let r;
+    let disp;
+    if (planArgs && (planArgs.planTitle || Array.isArray(planArgs.steps))) {
+      const evaluated = await apiJson('POST', '/api/dispatch/evaluate', {
+        title: planArgs.planTitle || '',
+        steps: planArgs.steps || [],
+      });
+      r = evaluated.routing || {};
+      disp = evaluated.dispatch || null;
+    } else {
+      r = await apiJson('GET', '/api/routing');
+      disp = r.dispatch || null;
+    }
     return {
       bal: Boolean(r.balanceEnabled),
       simple: r.tiers?.simple?.model || null,
@@ -342,6 +354,15 @@ async function fetchCompactRouting() {
       complex: r.tiers?.complex?.model || null,
       pick: r.recommended?.model || null,
       peer: r.recommended?.peer || null,
+      ...(disp
+        ? {
+            disp: {
+              act: disp.action,
+              savePct: disp.savingsPct,
+              cMainK: disp.mainContextK,
+            },
+          }
+        : {}),
     };
   } catch {
     return undefined;
@@ -352,7 +373,7 @@ async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'vibeplan_start_plan': {
       const res = await apiJson('POST', '/api/plans/quick-start', args);
-      const routing = await fetchCompactRouting();
+      const routing = await fetchCompactRouting(args);
       return {
         ok: true,
         trackId: res.track?.id,
